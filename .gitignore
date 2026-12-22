@@ -115,3 +115,9 @@ travis.log
 
 #*.stl
 #*.step
+
+# converter output and local leftovers
+/examples/step/
+/tests/resources/*.step
+*.FCBak
+.ipynb_checkpoints/

@@ -1,0 +1,110 @@
+{
+ "slanted_cylinder": {
+  "description": "Cylinder cut by an oblique plane: elliptic contour.",
+  "volume": 5026.548245575795,
+  "area": 1689.8653098827485,
+  "faces": 3
+ },
+ "ellipsoid": {
+  "description": "Triaxial ellipsoid.",
+  "volume": 2010.6252283633223,
+  "area": 851.20018553658,
+  "faces": 1
+ },
+ "torus_ring": {
+  "description": "Complete torus.",
+  "volume": 9869.604401089357,
+  "area": 3947.841760435744,
+  "faces": 1
+ },
+ "elliptic_plate": {
+  "description": "Plate with elliptic outline and elliptic hole.",
+  "volume": 8821.689717022957,
+  "area": 4184.432142027208,
+  "faces": 4
+ },
+ "countersunk_plate": {
+  "description": "Plate with counterbored and countersunk holes.",
+  "volume": 22135.192444750952,
+  "area": 7378.484979043999,
+  "faces": 16
+ },
+ "half_ball_pin": {
+  "description": "Pin with hemispherical tip and conical end.",
+  "volume": 2781.3566959781638,
+  "area": 1222.0795422464296,
+  "faces": 4
+ },
+ "hollow_sphere": {
+  "description": "Sphere with a concentric cavity (solid with void).",
+  "volume": 2752.035164544659,
+  "area": 1872.3892215395167,
+  "faces": 2
+ },
+ "two_bodies": {
+  "description": "Two separate solids in one file.",
+  "volume": 5717.256661176919,
+  "area": 2731.9468914507715,
+  "faces": 13
+ },
+ "rounded_box": {
+  "description": "Box with all edges filleted: planes, cylinders and spheres.",
+  "volume": 6757.168026453495,
+  "area": 2070.4777960769384,
+  "faces": 26
+ },
+ "pipe_tee": {
+  "description": "Pipe tee: cylinder-cylinder intersections are free space curves.",
+  "volume": 8205.530355526562,
+  "area": 8496.353670941087,
+  "faces": 7
+ },
+ "flange": {
+  "description": "Flange with hub, fillet, bolt circle and countersinks.",
+  "volume": 46946.77975916992,
+  "area": 16056.052038345402,
+  "faces": 21
+ },
+ "dice": {
+  "description": "Rounded die (cube common sphere) with spherical pips.",
+  "volume": 7563.907912546229,
+  "area": 2227.3891914551473,
+  "faces": 33
+ },
+ "bearing_block": {
+  "description": "Bearing housing: bore, base slots, fillets, oil hole.",
+  "volume": 49876.51457980512,
+  "area": 13599.973528141783,
+  "faces": 38
+ },
+ "cross_drilled_ball": {
+  "description": "Ball with three crossing bores and a flat.",
+  "volume": 10325.60077944609,
+  "area": 4109.006537830004,
+  "faces": 8
+ },
+ "vase": {
+  "description": "Turned free-form profile: general surface of revolution.",
+  "volume": 22441.345262366664,
+  "area": 4599.516036205768,
+  "faces": 3
+ },
+ "cam": {
+  "description": "Cam disc with closed free-form outline and keyed bore.",
+  "volume": 9532.476571747498,
+  "area": 3725.5213043552926,
+  "faces": 8
+ },
+ "manifold_block": {
+  "description": "Valve block: many crossing bores, steps, chamfers and a dome.",
+  "volume": 120321.911111307,
+  "area": 24055.98510208718,
+  "faces": 28
+ },
+ "bottle_knob": {
+  "description": "Knob: sphere, grip flutes (cylinders), torus fillet, inclined bore.",
+  "volume": 12481.082921736528,
+  "area": 3587.683873878402,
+  "faces": 40
+ }
+}
