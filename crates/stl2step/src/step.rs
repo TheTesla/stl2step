@@ -1,0 +1,553 @@
+//! Compact STEP (ISO 10303-21, AP214) writer without a CAD kernel.
+
+use crate::brep::Brep;
+use crate::curve::Curve;
+use crate::linalg::{v3, V3};
+use crate::mesh::{inside, volume, Mesh, NONE};
+use crate::spline::{Node, Spline};
+use crate::surface::{Surface, *};
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::fmt::Write;
+
+/// Supplemental geometry for the CAD user.
+pub enum Extra {
+    Axis { label: String, a: V3, b: V3 },
+    Point { label: String, p: V3 },
+}
+
+/// STEP real literal with 12 significant digits.
+fn real(x: f64) -> String {
+    if x == 0.0 || !x.is_finite() {
+        return "0.".into();
+    }
+    let s = format!("{x:.11e}");
+    let (m, e) = s.split_once('e').unwrap();
+    let e: i32 = e.parse().unwrap();
+    if (-5..12).contains(&e) {
+        let s = format!("{:.*}", (11 - e).max(0) as usize, x);
+        return if s.contains('.') { s.trim_end_matches('0').to_string() } else { s + "." };
+    }
+    let m = m.trim_end_matches('0');
+    format!("{m}E{e}")
+}
+
+/// STEP string literal; non ASCII characters use the X2 encoding.
+fn text(s: &str) -> String {
+    let mut o = String::from("'");
+    for ch in s.chars() {
+        match ch {
+            '\'' => o.push_str("''"),
+            '\\' => o.push_str("\\\\"),
+            ' '..='~' => o.push(ch),
+            _ => {
+                o.push_str("\\X2\\");
+                ch.encode_utf16(&mut [0; 2]).iter().for_each(|u| write!(o, "{u:04X}").unwrap());
+                o.push_str("\\X0\\");
+            }
+        }
+    }
+    o.push('\'');
+    o
+}
+
+fn refs(ids: impl IntoIterator<Item = usize>) -> String {
+    let v: Vec<String> = ids.into_iter().map(|i| format!("#{i}")).collect();
+    format!("({})", v.join(","))
+}
+
+fn reals(x: &[f64]) -> String {
+    x.iter().map(|&x| real(x)).collect::<Vec<_>>().join(",")
+}
+
+fn flag(b: bool) -> &'static str {
+    if b {
+        ".T."
+    } else {
+        ".F."
+    }
+}
+
+/// Collects entities; identical geometry is written only once.
+struct Writer {
+    lines: Vec<String>,
+    known: HashMap<String, usize>,
+    tol: f64,
+}
+
+impl Writer {
+    fn unique(&mut self, body: String) -> usize {
+        self.lines.push(body);
+        self.lines.len()
+    }
+
+    fn add(&mut self, body: String) -> usize {
+        if let Some(&n) = self.known.get(&body) {
+            return n;
+        }
+        let n = self.unique(body.clone());
+        self.known.insert(body, n);
+        n
+    }
+
+    fn point(&mut self, p: V3) -> usize {
+        self.add(format!("CARTESIAN_POINT('',({}))", reals(&p.0)))
+    }
+
+    fn direction(&mut self, d: V3) -> usize {
+        let d = d.0.map(|x| if x.abs() < 1e-14 { 0.0 } else { x });
+        self.add(format!("DIRECTION('',({}))", reals(&d)))
+    }
+
+    fn placement(&mut self, c: V3, z: V3, x: V3) -> usize {
+        let (c, z, x) = (self.point(c), self.direction(z), self.direction(x));
+        self.add(format!("AXIS2_PLACEMENT_3D('',#{c},#{z},#{x})"))
+    }
+
+    fn line(&mut self, a: V3, b: V3) -> usize {
+        let d = self.direction((b - a).unit());
+        let v = self.add(format!("VECTOR('',#{d},1.)"));
+        let p = self.point(a);
+        self.add(format!("LINE('',#{p},#{v})"))
+    }
+
+    fn conic(&mut self, c: V3, x: V3, z: V3, a: f64, b: f64) -> usize {
+        // the first semi axis of a STEP ellipse need not be the larger one,
+        // but several readers insist on it
+        let (x, a, b) = if a >= b { (x, a, b) } else { (z.cross(x), b, a) };
+        let p = self.placement(c, z, x);
+        if a == b {
+            self.add(format!("CIRCLE('',#{p},{})", real(a)))
+        } else {
+            self.add(format!("ELLIPSE('',#{p},{},{})", real(a), real(b)))
+        }
+    }
+
+    fn spline(&mut self, s: &Spline<3>) -> usize {
+        let (c, k, m) = s.bspline();
+        let c: Vec<usize> = c.into_iter().map(|p| self.point(V3(p))).collect();
+        let m: Vec<String> = m.iter().map(|m| m.to_string()).collect();
+        self.add(format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',3,{},.UNSPECIFIED.,{},.F.,({}),({}),.UNSPECIFIED.)",
+            refs(c),
+            flag(s.closed),
+            m.join(","),
+            reals(&k)
+        ))
+    }
+
+    fn curve(&mut self, c: &Curve) -> usize {
+        match c {
+            Curve::Line { a, b } => self.line(*a, *b),
+            Curve::Conic { c, x, z, a, b, .. } => self.conic(*c, *x, *z, *a, *b),
+            Curve::Spline(s) => self.spline(s),
+        }
+    }
+
+    fn extrude(&mut self, curve: usize, z: V3) -> usize {
+        let d = self.direction(z);
+        let v = self.add(format!("VECTOR('',#{d},1.)"));
+        self.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{curve},#{v})"))
+    }
+
+    /// `span` limits the local z range of helical surfaces.
+    fn surface(&mut self, s: &Surface, span: [f64; 2]) -> usize {
+        let simple = match s.kind {
+            Plane => Some(("PLANE", 0)),
+            Cylinder => Some(("CYLINDRICAL_SURFACE", 1)),
+            Cone => Some(("CONICAL_SURFACE", 2)),
+            Sphere => Some(("SPHERICAL_SURFACE", 1)),
+            Torus => Some(("TOROIDAL_SURFACE", 2)),
+            _ => None,
+        };
+        if let Some((name, n)) = simple {
+            let p = self.placement(s.c, s.z, s.x);
+            let par: String = s.s[..n].iter().map(|&x| format!(",{}", real(x))).collect();
+            return self.add(format!("{name}('',#{p}{par})"));
+        }
+        // planar profile placed in space
+        let place = |x: V3, y: V3| -> Spline<3> {
+            let p = s.profile.as_ref().unwrap();
+            let map = |q: [f64; 2]| x * q[0] + y * q[1];
+            Spline {
+                closed: p.closed,
+                nodes: p.nodes.iter().map(|n| Node { p: (s.c + map(n.p)).0, t: map(n.t).0, u: n.u }).collect(),
+            }
+        };
+        match s.kind {
+            EllipticCylinder => {
+                let c = self.conic(s.c, s.x, s.z, s.s[0], s.s[1]);
+                self.extrude(c, s.z)
+            }
+            Ellipsoid => self.ellipsoid(s),
+            Extrusion => {
+                let c = self.spline(&place(s.x, s.y));
+                self.extrude(c, s.z)
+            }
+            Revolution => {
+                let c = self.spline(&place(s.x, s.z));
+                let (p, d) = (self.point(s.c), self.direction(s.z));
+                let a = self.add(format!("AXIS1_PLACEMENT('',#{p},#{d})"));
+                self.add(format!("SURFACE_OF_REVOLUTION('',#{c},#{a})"))
+            }
+            Helical => self.helical(s, span),
+            _ => self.height_field(s),
+        }
+    }
+
+    /// Bicubic B-spline surface; `net` is indexed `[u][v]`.
+    fn bicubic(&mut self, net: &[Vec<V3>], u: (&[f64], &[usize]), v: (&[f64], &[usize]), closed_u: bool) -> usize {
+        let rows: Vec<String> =
+            net.iter().map(|r| refs(r.iter().map(|&p| self.point(p)).collect::<Vec<_>>())).collect();
+        let ints = |m: &[usize]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",");
+        self.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,{},.F.,.F.,({}),({}),({}),({}),.UNSPECIFIED.)",
+            rows.join(","),
+            flag(closed_u),
+            ints(u.1),
+            ints(v.1),
+            reals(u.0),
+            reals(v.0)
+        ))
+    }
+
+    /// Uniform height field converted to clamped knots.
+    fn height_field(&mut self, s: &Surface) -> usize {
+        let f = s.field.as_ref().unwrap();
+        let [nu, nv] = f.cells;
+        // clamped control point i as combination of three uniform ones
+        let clamp = |i: usize, n: usize| -> [(usize, f64); 3] {
+            let last = n + 2;
+            match i {
+                0 => [(0, 1.0 / 6.0), (1, 4.0 / 6.0), (2, 1.0 / 6.0)],
+                1 => [(1, 2.0 / 3.0), (2, 1.0 / 3.0), (0, 0.0)],
+                _ if i == last => [(last, 1.0 / 6.0), (last - 1, 4.0 / 6.0), (last - 2, 1.0 / 6.0)],
+                _ if i == last - 1 => [(last - 1, 2.0 / 3.0), (last - 2, 1.0 / 3.0), (0, 0.0)],
+                _ => [(i, 1.0), (0, 0.0), (0, 0.0)],
+            }
+        };
+        let mut net = vec![vec![V3::ZERO; nv + 3]; nu + 3];
+        for (i, row) in net.iter_mut().enumerate() {
+            for (j, p) in row.iter_mut().enumerate() {
+                let mut q = V3::ZERO;
+                for (a, wa) in clamp(i, nu) {
+                    for (b, wb) in clamp(j, nv) {
+                        let x = f.origin[0] + (a as f64 - 1.0) * f.step[0];
+                        let y = f.origin[1] + (b as f64 - 1.0) * f.step[1];
+                        q += v3(x, y, f.net[a * (nv + 3) + b]) * (wa * wb);
+                    }
+                }
+                *p = s.world(q);
+            }
+        }
+        let knots = |n: usize| -> (Vec<f64>, Vec<usize>) {
+            let mut m = vec![1; n + 1];
+            m[0] = 4;
+            m[n] = 4;
+            ((0..=n).map(|i| i as f64).collect(), m)
+        };
+        let (ku, kv) = (knots(nu), knots(nv));
+        self.bicubic(&net, (&ku.0, &ku.1), (&kv.0, &kv.1), false)
+    }
+
+    /// Screw motion of the profile; the rotation is a C1 cubic spline in z.
+    fn helical(&mut self, s: &Surface, span: [f64; 2]) -> usize {
+        let p = s.profile.as_ref().unwrap();
+        let (c, ku, mu) = p.bspline();
+        let w = s.s[0];
+        let rmax = c.iter().map(|c| c[0].hypot(c[1])).fold(0.0, f64::max);
+        // cubic Hermite interpolation of the unit circle: error a^4 / 384
+        let step = (384.0 * self.tol / 3.0 / rmax).powf(0.25).min(0.8);
+        let n = ((w.abs() * (span[1] - span[0]) / step).ceil() as usize).max(1);
+        let motion = Spline {
+            closed: false,
+            nodes: (0..=n)
+                .map(|i| {
+                    let z = span[0] + (span[1] - span[0]) * i as f64 / n as f64;
+                    let (sn, cs) = (w * z).sin_cos();
+                    Node { p: [cs, sn, z], t: [-w * sn, w * cs, 1.0], u: z }
+                })
+                .collect(),
+        };
+        let (mc, kv, mv) = motion.bspline();
+        let net: Vec<Vec<V3>> = c
+            .iter()
+            .map(|c| {
+                mc.iter()
+                    .map(|m| s.world(v3(c[0] * m[0] - c[1] * m[1], c[0] * m[1] + c[1] * m[0], m[2])))
+                    .collect()
+            })
+            .collect();
+        self.bicubic(&net, (&ku, &mu), (&kv, &mv), p.closed)
+    }
+
+    /// STEP has no ellipsoid: exact rational quadratic B-spline surface.
+    fn ellipsoid(&mut self, s: &Surface) -> usize {
+        let ring = [(1., 0.), (1., 1.), (0., 1.), (-1., 1.), (-1., 0.), (-1., -1.), (0., -1.), (1., -1.), (1., 0.)];
+        let mer = [(0., -1.), (1., -1.), (1., 0.), (1., 1.), (0., 1.)];
+        let w = |i: usize| if i % 2 == 1 { 0.5f64.sqrt() } else { 1.0 };
+        let (mut rows, mut weights) = (Vec::new(), Vec::new());
+        for (i, (a, b)) in ring.iter().enumerate() {
+            let p: Vec<usize> = mer
+                .iter()
+                .map(|(q, h)| self.point(s.world(v3(a * q * s.s[0], b * q * s.s[1], h * s.s[2]))))
+                .collect();
+            rows.push(refs(p));
+            weights.push(format!("({})", reals(&[0, 1, 2, 3, 4].map(|j| w(i) * w(j)))));
+        }
+        self.add(format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.F.,.F.)\
+             B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,3),(0.,1.,2.,3.,4.),(0.,1.,2.),.UNSPECIFIED.)\
+             GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            rows.join(","),
+            weights.join(",")
+        ))
+    }
+
+    /// Seam loop for a face covering a whole closed surface.
+    fn seam(&mut self, s: &Surface) -> String {
+        let [a, b, c] = s.s;
+        let conic = |c, x, z, a, b| Curve::Conic { c, x, z, a, b, u0: 0.0, u1: 2.0 * PI };
+        let (curves, order): (Vec<Curve>, &[(usize, bool)]) = match s.kind {
+            Torus => (
+                vec![conic(s.c, s.x, s.z, a + b, a + b), conic(s.c + s.x * a, s.x, -s.y, b, b)],
+                &[(0, true), (1, true), (0, false), (1, false)],
+            ),
+            k => {
+                // half meridian from the south pole to the north pole
+                let h = if k == Sphere { a } else { c };
+                let mut m = conic(s.c, -s.z, -s.y, h, a);
+                if let Curve::Conic { u1, .. } = &mut m {
+                    *u1 = PI;
+                }
+                (vec![m], &[(0, true), (0, false)])
+            }
+        };
+        let edges: Vec<usize> = curves
+            .iter()
+            .map(|c| {
+                let ends = [c.at(0.0), if s.kind == Torus { c.at(0.0) } else { c.at(1.0) }];
+                let v = ends.map(|p| {
+                    let p = self.point(p);
+                    self.add(format!("VERTEX_POINT('',#{p})"))
+                });
+                let g = self.curve(c);
+                self.unique(format!("EDGE_CURVE('',#{},#{},#{g},.T.)", v[0], v[1]))
+            })
+            .collect();
+        let o: Vec<usize> = order
+            .iter()
+            .map(|&(i, f)| self.unique(format!("ORIENTED_EDGE('',*,*,#{},{})", edges[i], flag(f))))
+            .collect();
+        refs(o)
+    }
+}
+
+/// Face name with the characteristic dimensions.
+pub fn describe(s: &Surface) -> String {
+    let f = |x: f64| {
+        let d = (4 - x.abs().max(1e-9).log10().floor() as i32).clamp(0, 9) as usize;
+        let t = format!("{x:.d$}");
+        if t.contains('.') {
+            t.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            t
+        }
+    };
+    let [a, b, c] = s.s;
+    match s.kind {
+        Plane => String::new(),
+        Cylinder | Sphere => format!("{} R{}", s.kind.name(), f(a)),
+        Cone => format!("cone {}deg", f(2.0 * b.to_degrees())),
+        Torus => format!("torus R{} r{}", f(a), f(b)),
+        EllipticCylinder => format!("elliptic cylinder {}x{}", f(a), f(b)),
+        Ellipsoid => format!("ellipsoid {}x{}x{}", f(a), f(b), f(c)),
+        Helical => format!("helical lead {}", f(2.0 * PI / a)),
+        _ => s.kind.name().into(),
+    }
+}
+
+/// Returns the complete STEP file.  `spans` holds the local z range of every
+/// surface, `time` the ISO time stamp for the header.
+pub fn write(
+    brep: &Brep,
+    surf: &[Surface],
+    m: &Mesh,
+    extra: &[Extra],
+    tol: f64,
+    name: &str,
+    spans: &[[f64; 2]],
+    time: &str,
+) -> String {
+    let mut w = Writer { lines: Vec::new(), known: HashMap::new(), tol };
+    let mut vertex: Vec<usize> = vec![0; brep.vertices.len()];
+    let mut edge: Vec<usize> = vec![0; brep.edges.len()];
+    let mut shells: Vec<(u32, Vec<usize>)> = Vec::new();
+    let mut shell_of: HashMap<u32, usize> = HashMap::new();
+    for f in &brep.faces {
+        let s = &surf[f.surface];
+        let mut bounds = Vec::new();
+        let mut outer = (0, -1.0);
+        for lp in &f.loops {
+            let mut ids = Vec::with_capacity(lp.len());
+            let (mut lo, mut hi) = (V3([f64::INFINITY; 3]), V3([f64::NEG_INFINITY; 3]));
+            for &(e, fwd) in lp {
+                let ed = &brep.edges[e];
+                if edge[e] == 0 {
+                    for v in ed.ends {
+                        if vertex[v] == 0 {
+                            let p = w.point(brep.vertices[v]);
+                            vertex[v] = w.unique(format!("VERTEX_POINT('',#{p})"));
+                        }
+                    }
+                    let c = w.curve(&ed.curve);
+                    let [a, b] = ed.ends.map(|v| vertex[v]);
+                    edge[e] = w.unique(format!("EDGE_CURVE('',#{a},#{b},#{c},.T.)"));
+                }
+                for q in [0.0, 0.33, 0.66] {
+                    lo = lo.min(ed.curve.at(q));
+                    hi = hi.max(ed.curve.at(q));
+                }
+                ids.push(w.unique(format!("ORIENTED_EDGE('',*,*,#{},{})", edge[e], flag(fwd))));
+            }
+            if (hi - lo).norm() > outer.1 {
+                outer = (bounds.len(), (hi - lo).norm());
+            }
+            bounds.push(refs(ids));
+        }
+        if bounds.is_empty() && matches!(s.kind, Sphere | Torus | Ellipsoid) {
+            bounds.push(w.seam(s));
+        }
+        let fb: Vec<usize> = bounds
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let l = w.unique(format!("EDGE_LOOP('',{b})"));
+                let kind = if s.kind == Plane && i == outer.0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
+                w.unique(format!("{kind}('',#{l},.T.)"))
+            })
+            .collect();
+        let g = w.surface(s, spans[f.surface]);
+        let id =
+            w.unique(format!("ADVANCED_FACE({},{},#{g},{})", text(&describe(s)), refs(fb), flag(s.sign > 0.0)));
+        let k = *shell_of.entry(f.body).or_insert_with(|| {
+            shells.push((f.body, Vec::new()));
+            shells.len() - 1
+        });
+        shells[k].1.push(id);
+    }
+
+    // solids, cavities and open shells
+    let mut tris: HashMap<u32, (Vec<[u32; 3]>, bool)> = HashMap::new();
+    for (i, t) in m.t.iter().enumerate() {
+        let e = tris.entry(m.body[i]).or_insert((Vec::new(), true));
+        e.0.push(*t);
+        e.1 &= m.adj[i].iter().all(|&j| j != NONE);
+    }
+    let (mut solids, mut voids, mut open) = (Vec::new(), Vec::new(), Vec::new());
+    for (b, faces) in shells {
+        let (t, closed) = &tris[&b];
+        if *closed {
+            let v = volume(&m.v, t, m.v[t[0][0] as usize]);
+            if v > 0.0 { &mut solids } else { &mut voids }.push((faces, t, v.abs()));
+        } else {
+            open.push(w.unique(format!("OPEN_SHELL('',{})", refs(faces))));
+        }
+    }
+    let mut holes: Vec<Vec<usize>> = vec![Vec::new(); solids.len()];
+    for (faces, t, _) in voids {
+        let p = m.v[t[0][0] as usize];
+        let owner = (0..solids.len())
+            .filter(|&i| inside(p, &m.v, solids[i].1))
+            .min_by(|&a, &b| solids[a].2.total_cmp(&solids[b].2));
+        if let Some(o) = owner {
+            let s = w.unique(format!("CLOSED_SHELL('',{})", refs(faces)));
+            holes[o].push(w.unique(format!("ORIENTED_CLOSED_SHELL('',*,#{s},.T.)")));
+        }
+    }
+    let label = text(name);
+    let mut items = Vec::new();
+    for ((faces, _, _), h) in solids.into_iter().zip(holes) {
+        let o = w.unique(format!("CLOSED_SHELL('',{})", refs(faces)));
+        items.push(if h.is_empty() {
+            w.unique(format!("MANIFOLD_SOLID_BREP({label},#{o})"))
+        } else {
+            w.unique(format!("BREP_WITH_VOIDS({label},#{o},{})", refs(h)))
+        });
+    }
+
+    // units and product structure
+    let mm = w.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let rad = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let ster = w.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())".into());
+    let unc = w.add(format!(
+        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{mm},'distance_accuracy_value','')",
+        real(tol)
+    ));
+    let ctx = w.add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))\
+         GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{rad},#{ster}))REPRESENTATION_CONTEXT('',''))"
+    ));
+    let origin = w.placement(V3::ZERO, V3::Z, v3(1.0, 0.0, 0.0));
+    let app = w.add("APPLICATION_CONTEXT('core data for automotive mechanical design processes')".into());
+    w.add(format!("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{app})"));
+    let pc = w.add(format!("PRODUCT_CONTEXT('',#{app},'mechanical')"));
+    let prod = w.add(format!("PRODUCT({label},{label},'',(#{pc}))"));
+    w.add(format!("PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{prod}))"));
+    let form = w.add(format!("PRODUCT_DEFINITION_FORMATION('','',#{prod})"));
+    let pdc = w.add(format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{app},'design')"));
+    let pd = w.add(format!("PRODUCT_DEFINITION('design','',#{form},#{pdc})"));
+    let pds = w.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+
+    let mut reps = Vec::new();
+    if !items.is_empty() {
+        items.insert(0, origin);
+        reps.push(w.add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',{},#{ctx})", refs(items))));
+    }
+    if !open.is_empty() {
+        let s = w.add(format!("SHELL_BASED_SURFACE_MODEL({label},{})", refs(open)));
+        reps.push(w.add(format!("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{origin},#{s}),#{ctx})")));
+    }
+    if !extra.is_empty() {
+        let ids: Vec<usize> = extra
+            .iter()
+            .map(|e| match e {
+                Extra::Point { label, p } => w.unique(format!("CARTESIAN_POINT({},({}))", text(label), reals(&p.0))),
+                Extra::Axis { label, a, b } => {
+                    let (l, pa, pb) = (w.line(*a, *b), w.point(*a), w.point(*b));
+                    w.unique(format!(
+                        "TRIMMED_CURVE({},#{l},(#{pa},PARAMETER_VALUE(0.)),(#{pb},PARAMETER_VALUE({})),.T.,.PARAMETER.)",
+                        text(label),
+                        real((*b - *a).norm())
+                    ))
+                }
+            })
+            .collect();
+        let g = w.add(format!("GEOMETRIC_CURVE_SET('construction geometry',{})", refs(ids)));
+        reps.push(w.add(format!(
+            "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION('construction geometry',(#{origin},#{g}),#{ctx})"
+        )));
+    }
+    let main = if reps.len() == 1 {
+        reps[0]
+    } else {
+        let r = w.add(format!("SHAPE_REPRESENTATION({label},(#{origin}),#{ctx})"));
+        for x in reps {
+            w.add(format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{r},#{x})"));
+        }
+        r
+    };
+    w.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{main})"));
+
+    let mut out = format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('reverse engineered from STL'),'2;1');\n\
+         FILE_NAME({label},'{time}',(''),(''),'stl2step {}','stl2step','');\n\
+         FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\nENDSEC;\nDATA;\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    for (i, l) in w.lines.iter().enumerate() {
+        writeln!(out, "#{}={l};", i + 1).unwrap();
+    }
+    out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+    out
+}

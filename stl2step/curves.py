@@ -5,6 +5,7 @@ import math
 import numpy as np
 
 from stl2step import geometry as geo
+from stl2step import splinefit
 from stl2step.surfaces import bessel_tangents
 
 
@@ -61,13 +62,25 @@ class Conic:
 
 
 class Spline:
-    """C1 cubic spline through points with given tangents."""
+    """C1 cubic spline: nodes, derivatives and knots (default: chord length)."""
 
     kind = "spline"
 
-    def __init__(self, p, t):
+    def __init__(self, p, t, knots=None):
         self.p, self.t = np.asarray(p), np.asarray(t)
-        self.h = np.linalg.norm(np.diff(self.p, axis=0), axis=1)
+        if knots is None:
+            self.h = np.linalg.norm(np.diff(self.p, axis=0), axis=1)
+        else:
+            self.h = np.diff(knots)
+
+    @classmethod
+    def fitted(cls, pts, closed, tol):
+        """Spline with few nodes through ordered points, or None."""
+        nodes = splinefit.fit(pts, closed, tol)
+        if nodes is None:
+            return None
+        d = pts.shape[1]
+        return cls(nodes[:, :d], nodes[:, d : 2 * d], nodes[:, -1])
 
     def at(self, s):
         """Point at parameter ``s`` in 0..1."""
@@ -256,7 +269,7 @@ def compose(pts, closed, tol, max_angle):
             e += 1
         if e - k >= 4:
             p = pts[raw[k][1] : raw[e - 1][2] + 1]
-            out.append(Spline(p, bessel_tangents(p, False)))
+            out.append(Spline.fitted(p, False, tol) or Spline(p, bessel_tangents(p, False)))
             k = e
         else:
             for q in raw[k : max(e, k + 1)]:

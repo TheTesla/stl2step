@@ -1,0 +1,6 @@
+[package]
+name="stl2step-py"
+version.workspace=true
+edition.workspace=true
+[lib]
+path="src/lib.rs"

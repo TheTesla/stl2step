@@ -1,0 +1,10 @@
+[package]
+name = "stl2step"
+description = "Reverse engineering of STL meshes into compact STEP files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rayon = "1"

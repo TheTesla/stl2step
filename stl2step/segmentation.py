@@ -9,7 +9,7 @@ on one, and why the flat facets of a tessellated cylinder do not stay planes.
 Stages (see ``docs/en/algorithm.md``):
 
 1. :func:`find_facets` - exactly coplanar, connected triangles.
-2. :func:`lock_planes` - facets with five or more corners are real planes.
+2. :func:`lock_planes` - large facets with five or more corners are planes.
 3. :func:`segment` - fits whole smooth patches, then grows from local seeds.
 """
 
@@ -112,41 +112,73 @@ def find_facets(v, t, adj, nrm, area, height, noise):
 
 
 @njit
-def lock_planes(v, t, adj, facet, count, order, start):
-    """Flag facets with at least five corners - those are never curved."""
+def _hull_corners(x, y, eps):
+    """Number of corners of the 2D convex hull (straight within ``eps``)."""
+    n = len(x)
+    # an odd angle keeps typical edges away from the sweep direction, where
+    # rounding noise would spoil the order
+    x, y = 0.8138 * x + 0.5812 * y, 0.8138 * y - 0.5812 * x
+    order = np.argsort(x)
+    hull = np.empty(2 * n + 2, dtype=np.int64)
+    c = 0
+    for part in range(2):
+        base = c
+        for r in range(n):
+            i = order[r] if part == 0 else order[n - 1 - r]
+            while c - base >= 2:
+                a, b = hull[c - 2], hull[c - 1]
+                ux, uy = x[i] - x[a], y[i] - y[a]
+                cr = ux * (y[b] - y[a]) - uy * (x[b] - x[a])
+                if cr >= -eps * math.sqrt(ux * ux + uy * uy):
+                    c -= 1
+                else:
+                    break
+            hull[c] = i
+            c += 1
+        c -= 1  # the last point starts the other half
+    return c
+
+
+@njit
+def lock_planes(v, t, adj, nrm, area, facet, count, order, start, noise, max_angle):
+    """Flag facets that are certainly planes and never part of a curved surface.
+
+    A facet of a tessellated cylinder or cone touches the surface only along
+    two lines, one of a doubly curved surface is about as large as its smooth
+    neighbours.  So a facet is locked if its convex hull has five or more
+    corners and it is clearly larger than the triangles around it.
+    """
     locked = np.zeros(count, dtype=np.bool_)
-    angle = np.zeros(len(v))
+    c_max = math.cos(1.05 * max_angle)
     for f in range(count):
         lo, hi = start[f], start[f + 1]
         if hi - lo < 3:
             continue
-        for step in range(2):
-            for r in range(lo, hi):
-                i = order[r]
-                for k in range(3):
-                    if step == 1:
-                        angle[t[i, k]] = 0.0
-                        continue
-                    a, b, c = v[t[i, k]], v[t[i, (k + 1) % 3]], v[t[i, (k + 2) % 3]]
-                    dot = nb = nc = 0.0
-                    for q in range(3):
-                        dot += (b[q] - a[q]) * (c[q] - a[q])
-                        nb += (b[q] - a[q]) ** 2
-                        nc += (c[q] - a[q]) ** 2
-                    cs = dot / (math.sqrt(nb * nc) + 1e-300)
-                    angle[t[i, k]] += math.acos(min(1.0, max(-1.0, cs)))
-            if step == 0:
-                corners = 0
-                for r in range(lo, hi):
-                    i = order[r]
-                    for k in range(3):
-                        w = angle[t[i, k]]
-                        if w > 0.0:
-                            # straight (pi) and interior (2 pi) are no corners
-                            if abs(w - math.pi) > 0.01 and abs(w - 2 * math.pi) > 0.01:
-                                corners += 1
-                            angle[t[i, k]] = -1.0
-                locked[f] = corners >= 5
+        s = order[lo]
+        ax = np.zeros(3)
+        ax[np.argmin(np.abs(nrm[s]))] = 1.0
+        ex = np.cross(nrm[s], ax)
+        ex /= math.sqrt((ex**2).sum())
+        ey = np.cross(nrm[s], ex)
+        x = np.empty(3 * (hi - lo))
+        y = np.empty(3 * (hi - lo))
+        total = 0.0
+        around = 0.0
+        smooth = 0
+        for r in range(lo, hi):
+            i = order[r]
+            total += area[i]
+            for k in range(3):
+                p = v[t[i, k]] - v[t[s, 0]]
+                x[3 * (r - lo) + k] = (p * ex).sum()
+                y[3 * (r - lo) + k] = (p * ey).sum()
+                j = adj[i, k]
+                if j >= 0 and facet[j] != f and (nrm[i] * nrm[j]).sum() > c_max:
+                    around += area[j]
+                    smooth += 1
+        if smooth and total * smooth < 4.0 * around:
+            continue
+        locked[f] = _hull_corners(x, y, 2.0 * noise) >= 5
     return locked
 
 
@@ -607,7 +639,7 @@ def segment(v, t, adj, nrm, area, height, cen, noise, tol, size, max_angle, enab
         for r in range(start[f], start[f + 1]):
             if area[order[r]] > area[first[f]]:
                 first[f] = order[r]
-    locked = lock_planes(v, t, adj, facet, nf, order, start)
+    locked = lock_planes(v, t, adj, nrm, area, facet, nf, order, start, noise, max_angle)
     free = np.ones(nt, dtype=np.bool_)
     mark = np.zeros(nt, dtype=np.int64)
     vmark = np.zeros(len(v), dtype=np.int64)

@@ -235,12 +235,16 @@ class Builder:
             if d[i] @ d[i + 1] < math.cos(1.3 * self.max_angle)
         ]
         if not cuts:
-            return [Spline(p, t)]
+            return [Spline.fitted(p, closed, 0.5 * self.tol) or Spline(p, t)]
         cuts = [0, *cuts, len(p) - 1]
         out = []
         for a, b in zip(cuts, cuts[1:]):
             q = p[a : b + 1]
-            out.append(Spline(q, bessel_tangents(q, False)) if len(q) > 2 else Line(q[0], q[1]))
+            if len(q) > 2:
+                cur = Spline.fitted(q, False, 0.5 * self.tol)
+                out.append(cur or Spline(q, bessel_tangents(q, False)))
+            else:
+                out.append(Line(q[0], q[1]))
         return out
 
     def _chains(self):

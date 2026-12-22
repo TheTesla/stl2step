@@ -1,0 +1,17 @@
+//! Reverse engineering of STL meshes into compact, meaningful STEP files.
+//!
+//! See [`pipeline::convert`] for the entry point.
+
+pub mod brep;
+pub mod curve;
+pub mod general;
+pub mod linalg;
+pub mod mesh;
+pub mod pipeline;
+pub mod segment;
+pub mod spline;
+pub mod step;
+pub mod stl;
+pub mod surface;
+
+pub use pipeline::{convert, Options, Output, Report};

@@ -44,6 +44,8 @@ ELL_CYLINDER = 5
 ELLIPSOID = 6
 EXTRUSION = 7
 REVOLUTION = 8
+HELICAL = 9
+FREEFORM = 10
 
 KIND_NAMES = (
     "plane",
@@ -55,6 +57,8 @@ KIND_NAMES = (
     "ellipsoid",
     "extrusion",
     "revolution",
+    "helical",
+    "freeform",
 )
 #: number of shape parameters per kind
 N_SHAPE = np.array([0, 1, 2, 1, 2, 2, 3], dtype=np.int64)
@@ -558,12 +562,14 @@ def _axis_from_normals(nrm):
 
 
 @njit
-def rotation_axis(cen, nrm, which):
-    """Axis met by all normal lines (linear line complex, pitch zero).
+def motion_axis(cen, nrm, which):
+    """Rigid motion that moves the surface in itself.
 
-    The normals of every surface of revolution intersect its axis.  ``which``
-    selects the best (0) or second best (1) candidate.  Returns point and
-    direction.
+    The normals of a helical surface belong to a linear line complex
+    ``n.m + (p x n).d = 0`` (Pottmann et al.); for a surface of revolution all
+    normals meet the axis and the pitch is zero.  ``which`` selects the best
+    (0) or second best (1) solution.  Returns a point on the axis, its
+    direction and the translation per radian.
     """
     n = len(cen)
     o = np.zeros(3)
@@ -623,7 +629,7 @@ def rotation_axis(cen, nrm, which):
     p[0] = o[0] + (d[1] * mo[2] - d[2] * mo[1]) * s
     p[1] = o[1] + (d[2] * mo[0] - d[0] * mo[2]) * s
     p[2] = o[2] + (d[0] * mo[1] - d[1] * mo[0]) * s
-    return p, d
+    return p, d, (d[0] * mo[0] + d[1] * mo[1] + d[2] * mo[2]) * s
 
 
 @njit
@@ -651,7 +657,7 @@ def initial(kind, pts, cen, nrm, variant):
         return _fit_ellipsoid(pts)
     m = np.zeros(15)
     if kind == TORUS:
-        p, d = rotation_axis(cen, nrm, variant)
+        p, d, _ = motion_axis(cen, nrm, variant)
         m[0], m[1], m[2] = p[0], p[1], p[2]
         set_frame(m, d[0], d[1], d[2])
         q = _project2(m, pts)

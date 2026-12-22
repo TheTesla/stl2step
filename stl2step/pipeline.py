@@ -82,7 +82,7 @@ def construction_geometry(surfs, points, tol):
                 centres.append((f"centre of {stepwriter.describe(s)}", c))
             if s.kind == geo.SPHERE:
                 continue
-        if s.kind in (geo.PLANE, geo.EXTRUSION):
+        if s.kind in (geo.PLANE, geo.EXTRUSION, geo.FREEFORM):
             continue
         h = (p - c) @ z
         lo, hi = c + h.min() * z, c + h.max() * z
@@ -101,6 +101,110 @@ def construction_geometry(surfs, points, tol):
         label = "axis of " + ", ".join(list(dict.fromkeys(names))[:4])
         out.append(("axis", label, o + (lo - over) * d, o + (hi + over) * d))
     return out + [("point", label, c) for label, c in centres]
+
+
+#: Description length (number of stored parameters) per surface and contour.
+COST = {
+    geo.PLANE: 6, geo.CYLINDER: 8, geo.CONE: 9, geo.SPHERE: 7, geo.TORUS: 10,
+    geo.ELL_CYLINDER: 11, geo.ELLIPSOID: 13,
+}
+
+
+def cost(surface):
+    """Description length of a surface including its share of contours."""
+    if surface.kind in COST:
+        return COST[surface.kind]
+    if surface.kind == geo.FREEFORM:
+        return 10 + surface.net.size
+    return 10 + 4 * len(surface.profile)
+
+
+def _compact(region, surfs):
+    """Renumber the regions after some of them have become empty."""
+    used = np.unique(region[region >= 0])
+    new = np.full(len(surfs) + 1, -1)
+    new[used] = np.arange(len(used))
+    return new[region], [surfs[i] for i in used]
+
+
+def general_surfaces(data, region, surfs, facet, tol, angle, enabled):
+    """Replace or complete the special surfaces by swept and freeform ones.
+
+    A swept surface wins if its description is shorter than that of all the
+    special surfaces and left-over facets it replaces (minimum description
+    length), which generalises the rule "special before general".
+    """
+    m, nrm, area, _, cen = data
+    curved = np.array([s.curved for s in surfs] + [True])
+    # planes of stage 1 are certain; everything else may be reconsidered
+    open_ = curved[region]
+    if enabled[[geo.EXTRUSION, geo.REVOLUTION, geo.HELICAL]].any():
+        comp = _smooth_components(m, nrm, open_, angle)
+        busy = np.zeros(len(m.t), dtype=bool)
+        for c in np.unique(comp[comp >= 0]):
+            tris = np.nonzero(comp == c)[0] if len(m.t) < 5000 else comp == c
+            ids = region[tris]
+            old = np.unique(ids[ids >= 0])
+            loose = len(np.unique(facet[tris][ids < 0]))
+            if loose >= 4 or len(old) > 30:
+                busy[tris] = True
+        for s, tris in surfaces.kinematic_candidates(
+            m, nrm, area, cen, busy, tol, angle, enabled
+        ):
+            ids, n = np.unique(region[tris], return_counts=True)
+            old = 6 * len(np.unique(facet[tris][region[tris] < 0]))
+            gone = []
+            for i, k in zip(ids, n):
+                if i >= 0 and k > 0.5 * (region == i).sum():
+                    old += cost(surfs[i])
+                    gone.append(i)
+            if cost(s) < old:
+                region[np.isin(region, gone)] = -1
+                region[tris] = len(surfs)
+                surfs.append(s)
+        region, surfs = _compact(region, surfs)
+    if enabled[geo.FREEFORM]:
+        # small special patches inside unrecognised areas are accidental
+        n = np.bincount(region[region >= 0], minlength=len(surfs))
+        i, k = np.nonzero(m.adj >= 0)
+        j = m.adj[i, k]
+        smooth = (nrm[i] * nrm[j]).sum(axis=1) > math.cos(1.05 * angle)
+        # leftover facets of real planes stay together with their neighbours
+        left = _smooth_components(m, nrm, region < 0, angle)
+        rough = np.zeros(len(m.t) + 1, dtype=bool)
+        for c in range(left.max() + 1):
+            rough[c] = len(np.unique(facet[left == c])) >= 4
+        rough = rough[left]
+        for _ in range(3):
+            touch = np.zeros(len(surfs), dtype=bool)
+            hit = smooth & (region[i] >= 0) & (region[j] < 0) & rough[j]
+            touch[region[i[hit]]] = True
+            drop = [r for r, s in enumerate(surfs) if touch[r] and s.curved and 0 < n[r] < 40]
+            if not drop:
+                break
+            lost = np.isin(region, drop)
+            region[lost] = -1
+            rough |= lost
+            n[drop] = 0
+        region, surfs = _compact(region, surfs)
+        for s, tris in surfaces.freeform_patches(m, nrm, area, cen, region < 0, tol, angle):
+            if cost(s) < 6 * len(np.unique(facet[tris])):
+                region[tris] = len(surfs)
+                surfs.append(s)
+    return region, surfs
+
+
+def _smooth_components(m, nrm, ok, angle):
+    """Label smoothly connected triangles (-1 where ``ok`` is false)."""
+    label = np.full(len(m.t), -1)
+    c_max = math.cos(1.05 * angle)
+    n = 0
+    for s in np.nonzero(ok)[0]:
+        if label[s] < 0:
+            tris = surfaces._smooth_connected(s, m.adj, ok, nrm, c_max)
+            label[tris] = n
+            n += 1
+    return label
 
 
 def convert(triangles, options=None, name="part"):
@@ -137,13 +241,10 @@ def convert(triangles, options=None, name="part"):
         enabled[: geo.ELLIPSOID + 1],
     )
     surfs = [surfaces.Surface(*a) for a in zip(kinds, models, signs)]
+    data = (m, nrm, area, height, cen)
+    lap("special")
+    region, surfs = general_surfaces(data, region, surfs, facet, tol, angle, enabled)
     free = region < 0
-    if enabled[geo.EXTRUSION] or enabled[geo.REVOLUTION]:
-        for s, tris in surfaces.find_swept(
-            m, nrm, area, height, cen, free, facet, seg_noise, tol, angle, enabled
-        ):
-            region[tris] = len(surfs)
-            surfs.append(s)
     kinds, models, signs = segmentation.flatten(
         m.v, m.t, m.adj, nrm, area, height, cen, free, facet, seg_noise, tol, m.size,
         angle, region, len(surfs),
@@ -176,7 +277,12 @@ def convert(triangles, options=None, name="part"):
     lap("contours")
 
     extra = construction_geometry(surfs, points, tol) if opt.construction else []
-    step = stepwriter.write_step(brep, m, extra, tol, name)
+    spans = []
+    for s, p in zip(surfs, points):
+        z = (p - s.m[:3]) @ s.m[9:12]
+        pad = 0.02 * np.ptp(z) + 5 * tol
+        spans.append((z.min() - pad, z.max() + pad))
+    step = stepwriter.write_step(brep, m, extra, tol, name, spans)
     lap("step")
 
     rep = Report(

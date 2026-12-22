@@ -8,6 +8,7 @@ import numpy as np
 
 from stl2step import geometry as geo
 from stl2step._version import __version__
+from stl2step.curves import Conic, Spline
 
 
 def real(x):
@@ -41,10 +42,22 @@ def refs(ids):
     return "(" + ",".join(f"#{i}" for i in ids) + ")"
 
 
+def _clamp(n):
+    """Matrix from uniform cubic control points to clamped ones, ``n`` spans."""
+    m = np.eye(n + 3)
+    m[0, :3] = 1 / 6, 4 / 6, 1 / 6
+    m[1, :3] = 0, 2 / 3, 1 / 3
+    m[-1, :] = m[-2, :] = 0
+    m[-1, -3:] = 1 / 6, 4 / 6, 1 / 6
+    m[-2, -3:] = 1 / 3, 2 / 3, 0
+    return m
+
+
 class StepWriter:
     """Collects entities; identical ones are written only once."""
 
-    def __init__(self):
+    def __init__(self, tol=1e-3):
+        self.tol = tol
         self.lines = []
         self.known = {}
 
@@ -102,10 +115,8 @@ class StepWriter:
             f"({','.join(real(k) for k in knots)}),.UNSPECIFIED.)"
         )
 
-    def surface(self, s):
-        """Any :class:`stl2step.surfaces.Surface`"""
-        from stl2step.curves import Conic, Spline
-
+    def surface(self, s, span=(0.0, 1.0)):
+        """Any :class:`stl2step.surfaces.Surface`; ``span`` limits local z"""
         m = s.m
         c, x, y, z = m[:3], m[3:6], m[6:9], m[9:12]
         if s.kind < geo.ELL_CYLINDER:
@@ -126,14 +137,71 @@ class StepWriter:
             else:
                 con = Conic(c, y, z, m[13], m[12])
             return self._extrude(self.curve(con), z)
-        p, t = s.profile[:, :2], s.profile[:, 2:]
+        if s.kind == geo.FREEFORM:
+            return self._height_field(s)
+        if s.kind == geo.HELICAL:
+            return self._helical(s, span)
+        p, t, k = s.profile[:, :2], s.profile[:, 2:4], s.profile[:, 4]
         if s.kind == geo.EXTRUSION:
             frame = np.array([x, y])
-            return self._extrude(self.curve(Spline(c + p @ frame, t @ frame)), z)
+            return self._extrude(self.curve(Spline(c + p @ frame, t @ frame, k)), z)
         frame = np.array([x, z])
-        cur = self.curve(Spline(c + p @ frame, t @ frame))
+        cur = self.curve(Spline(c + p @ frame, t @ frame, k))
         ax = self.add(f"AXIS1_PLACEMENT('',#{self.point(c)},#{self.direction(z)})")
         return self.add(f"SURFACE_OF_REVOLUTION('',#{cur},#{ax})")
+
+    def _bspline_surface(self, net, ku, mu, kv, mv, closed_u=False):
+        """Bicubic B-spline surface from a control net (nu, nv, 3)."""
+        rows = [refs([self.point(p) for p in row]) for row in net]
+        return self.add(
+            f"B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({','.join(rows)}),.UNSPECIFIED.,"
+            f"{'.T.' if closed_u else '.F.'},.F.,.F.,({','.join(map(str, mu))}),"
+            f"({','.join(map(str, mv))}),({','.join(map(real, ku))}),"
+            f"({','.join(map(real, kv))}),.UNSPECIFIED.)"
+        )
+
+    def _height_field(self, s):
+        """Uniform height field converted to clamped knots."""
+        n, m = s.net.shape[0] - 3, s.net.shape[1] - 3
+        cu, cv = _clamp(n), _clamp(m)
+        gx = s.box[0] + (np.arange(n + 3) - 1) * s.box[2]
+        gy = s.box[1] + (np.arange(m + 3) - 1) * s.box[3]
+        loc = np.stack(
+            np.broadcast_arrays(gx[:, None], gy[None, :], s.net), axis=-1
+        )
+        loc = np.einsum("ai,bj,ijk->abk", cu, cv, loc)
+        net = s.m[:3] + loc @ s.m[3:12].reshape(3, 3)
+        return self._bspline_surface(
+            net, range(n + 1), [4] + [1] * (n - 1) + [4],
+            range(m + 1), [4] + [1] * (m - 1) + [4],
+        )
+
+    def _helical(self, s, span):
+        """Screw motion of a profile; rotation by C1 cubic splines in z."""
+        ctrl, ku, mu = Spline(s.profile[:, :2], s.profile[:, 2:4], s.profile[:, 4]).bspline()
+        w = s.m[12]
+        lo, hi = span
+        rmax = np.linalg.norm(ctrl, axis=1).max()
+        # cubic Hermite interpolation of the unit circle: error a^4 / 384
+        step = min(0.8, (384 * self.tol / 3 / rmax) ** 0.25)
+        n = max(1, int(math.ceil(abs(w) * (hi - lo) / step)))
+        kv = np.linspace(lo, hi, n + 1)
+        a = w * kv
+        p = np.column_stack((np.cos(a), np.sin(a), kv))
+        t = np.column_stack((-w * np.sin(a), w * np.cos(a), np.ones(n + 1)))
+        motion, _, mv = Spline(p, t, kv).bspline()
+        cs, sn, zz = motion.T
+        x, y = ctrl.T
+        loc = np.stack(
+            (
+                np.outer(x, cs) - np.outer(y, sn),
+                np.outer(x, sn) + np.outer(y, cs),
+                np.broadcast_to(zz, (len(x), len(zz))),
+            ),
+            axis=-1,
+        )
+        net = s.m[:3] + loc @ s.m[3:12].reshape(3, 3)
+        return self._bspline_surface(net, ku, mu, kv, mv, s.closed_profile)
 
     def _extrude(self, cur, z):
         vec = self.add(f"VECTOR('',#{self.direction(z)},1.)")
@@ -163,8 +231,6 @@ class StepWriter:
 
 def _seam_loops(s):
     """Edge loop curves for faces covering a whole closed surface."""
-    from stl2step.curves import Conic
-
     m = s.m
     c, x, y, z = m[:3], m[3:6], m[6:9], m[9:12]
     if s.kind == geo.TORUS:
@@ -200,16 +266,18 @@ def describe(s):
         return f"elliptic cylinder {f(m[12])}x{f(m[13])}"
     if s.kind == geo.ELLIPSOID:
         return f"ellipsoid {f(m[12])}x{f(m[13])}x{f(m[14])}"
+    if s.kind == geo.HELICAL:
+        return f"helical lead {f(2 * math.pi / m[12])}"
     return s.name
 
 
-def write_step(brep, mesh, construction, tol, name):
+def write_step(brep, mesh, construction, tol, name, spans):
     """Return the STEP file as string.
 
     ``construction`` is a list of ``("axis", label, p, q)`` and
     ``("point", label, p)`` tuples, written as supplemental wireframe geometry.
     """
-    w = StepWriter()
+    w = StepWriter(tol)
     vertex = {}
 
     def vert(i):
@@ -261,7 +329,7 @@ def write_step(brep, mesh, construction, tol, name):
         label = "" if s.kind == geo.PLANE else describe(s)
         shells.setdefault(f.body, []).append(
             w.unique(
-                f"ADVANCED_FACE({text(label)},{refs(fb)},#{w.surface(s)},"
+                f"ADVANCED_FACE({text(label)},{refs(fb)},#{w.surface(s, spans[f.surface])},"
                 f"{'.T.' if s.sign > 0 else '.F.'})"
             )
         )

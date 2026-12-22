@@ -1,0 +1,484 @@
+//! The complete conversion: triangles in, STEP text and report out.
+
+use crate::brep::{self, Brep};
+use crate::general::{cost, freeform, sweeps};
+use crate::linalg::V3;
+use crate::mesh::{Mesh, NONE};
+use crate::segment::{flatten, segment, smooth_components, Facets, Params, Patch};
+use crate::step::{self, describe, Extra};
+use crate::surface::{Surface, *};
+use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
+
+/// Conversion settings.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Largest accepted deviation in file units.  None: only the rounding
+    /// noise of the file.  Larger values merge small details into fewer and
+    /// more meaningful surfaces.
+    pub tolerance: Option<f64>,
+    /// Largest angle (degrees) between facets of one smooth surface.
+    pub max_angle: f64,
+    /// Kinds to look for.
+    pub kinds: Vec<Kind>,
+    /// Write axes and centre points.
+    pub construction: bool,
+    /// Time stamp for the file header.
+    pub time: String,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            tolerance: None,
+            max_angle: 31.0,
+            kinds: Kind::ALL.to_vec(),
+            construction: true,
+            time: String::new(),
+        }
+    }
+}
+
+/// What was found and how well it fits the mesh.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub triangles: usize,
+    pub closed: bool,
+    pub volume: f64,
+    pub area: f64,
+    pub tolerance: f64,
+    pub surfaces: Vec<(&'static str, usize)>,
+    pub single_triangles: usize,
+    pub curves: BTreeMap<&'static str, usize>,
+    /// Largest distance of a mesh vertex from its surface.
+    pub max_deviation: f64,
+    /// Seconds per stage.
+    pub seconds: Vec<(&'static str, f64)>,
+}
+
+/// Everything the conversion produces.
+pub struct Output {
+    pub step: String,
+    pub report: Report,
+    pub mesh: Mesh,
+    /// Surface number per triangle.
+    pub region: Vec<u32>,
+    pub surfaces: Vec<Surface>,
+    pub brep: Brep,
+}
+
+/// Converts a triangle soup.
+pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, String> {
+    if opt.tolerance.is_some_and(|t| !(t > 0.0)) {
+        return Err("tolerance must be positive".into());
+    }
+    if !(opt.max_angle > 0.0 && opt.max_angle < 90.0) {
+        return Err("max_angle must be between 0 and 90 degrees".into());
+    }
+    let mut clock = Instant::now();
+    let mut seconds = Vec::new();
+    let mut lap = |name| {
+        seconds.push((name, clock.elapsed().as_secs_f64()));
+        clock = Instant::now();
+    };
+    let (mut lo, mut hi) = (V3([f64::INFINITY; 3]), V3([f64::NEG_INFINITY; 3]));
+    for &p in tri.iter().flatten() {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let far = lo.0.iter().chain(&hi.0).fold(0.0, |a: f64, b| a.max(b.abs()));
+    // rounding error of float32 coordinates and of six digit ASCII files
+    let noise = 3e-7 * (hi - lo).norm().max(0.5 * far);
+    let tol = opt.tolerance.map_or(10.0 * noise, |t| t.max(noise));
+    let max_angle = opt.max_angle.to_radians();
+    let mut enabled = [false; 11];
+    opt.kinds.iter().for_each(|&k| enabled[k as usize] = true);
+    let p = Params { noise, tol, loose: tol > 12.0 * noise, max_angle, enabled };
+
+    let m = Mesh::build(tri, noise, max_angle)?;
+    lap("mesh");
+    let fac = Facets::find(&m, 2.0 * noise);
+    let (special, planes) = segment(&m, &fac, &p);
+    lap("special surfaces");
+    let mut seg = Segmentation::new(&m, special);
+    seg.generalise(&m, &fac, planes, &p);
+    lap("general surfaces");
+    let mut free = seg.free();
+    for g in flatten(&m, &fac, &mut free, &p) {
+        seg.put(g);
+    }
+    if p.loose {
+        seg.tidy(&m, &p);
+    }
+    let (region, mut surf) = connected(&m, seg.region, seg.surf);
+    let mut groups = vec![Vec::new(); surf.len()];
+    region.iter().enumerate().for_each(|(i, &r)| groups[r as usize].push(i as u32));
+    let points: Vec<Vec<V3>> = groups.iter().map(|g| m.points(g)).collect();
+    clean(&mut surf, &points, &groups, &p);
+    lap("clean-up");
+    let brep = brep::build(&m, &region, &surf, &p);
+    lap("contours");
+    let extra = if opt.construction { construction(&surf, &points, tol) } else { Vec::new() };
+    let spans: Vec<[f64; 2]> = surf
+        .iter()
+        .zip(&points)
+        .map(|(s, p)| {
+            let [a, b] = range(p, s.c, s.z);
+            let pad = 0.02 * (b - a) + 5.0 * tol;
+            [a - pad, b + pad]
+        })
+        .collect();
+    let step = step::write(&brep, &surf, &m, &extra, tol, name, &spans, &opt.time);
+    lap("step");
+
+    let mut curves = BTreeMap::new();
+    brep.edges.iter().for_each(|e| *curves.entry(e.curve.name()).or_insert(0) += 1);
+    let report = Report {
+        triangles: m.t.len(),
+        closed: m.closed(),
+        volume: m.volume(),
+        area: m.area.iter().sum(),
+        tolerance: tol,
+        surfaces: Kind::ALL
+            .iter()
+            .map(|&k| (k.name(), surf.iter().filter(|s| s.kind == k).count()))
+            .filter(|x| x.1 > 0)
+            .collect(),
+        single_triangles: groups.iter().zip(&surf).filter(|(g, s)| g.len() == 1 && s.kind == Plane).count(),
+        curves,
+        max_deviation: surf.iter().zip(&points).map(|(s, p)| s.max_dist(p)).fold(0.0, f64::max),
+        seconds,
+    };
+    Ok(Output { step, report, mesh: m, region, surfaces: surf, brep })
+}
+
+fn range(p: &[V3], c: V3, z: V3) -> [f64; 2] {
+    p.iter().map(|&q| (q - c).dot(z)).fold([f64::INFINITY, f64::NEG_INFINITY], |r, h| [r[0].min(h), r[1].max(h)])
+}
+
+/// Assignment of triangles to surfaces while it is still changing.
+struct Segmentation {
+    region: Vec<u32>,
+    surf: Vec<Surface>,
+}
+
+impl Segmentation {
+    fn new(m: &Mesh, patches: Vec<Patch>) -> Self {
+        let mut s = Segmentation { region: vec![NONE; m.t.len()], surf: Vec::new() };
+        patches.into_iter().for_each(|g| s.put(g));
+        s
+    }
+
+    fn put(&mut self, g: Patch) {
+        g.1.iter().for_each(|&i| self.region[i as usize] = self.surf.len() as u32);
+        self.surf.push(g.0);
+    }
+
+    fn free(&self) -> Vec<bool> {
+        self.region.iter().map(|&r| r == NONE).collect()
+    }
+
+    fn sizes(&self) -> Vec<usize> {
+        let mut n = vec![0; self.surf.len()];
+        self.region.iter().filter(|&&r| r != NONE).for_each(|&r| n[r as usize] += 1);
+        n
+    }
+
+    /// Replaces or completes the special surfaces by swept and freeform ones.
+    ///
+    /// A swept surface wins if its description is shorter than that of all the
+    /// surfaces and left-over facets it replaces (minimum description length).
+    /// The first `planes` surfaces are certain and never replaced.
+    fn generalise(&mut self, m: &Mesh, fac: &Facets, planes: usize, p: &Params) {
+        let open: Vec<bool> = self.region.iter().map(|&r| r == NONE || r as usize >= planes).collect();
+        let mut busy = vec![false; m.t.len()];
+        for c in smooth_components(m, &open, p.max_angle) {
+            let left: Vec<u32> = c.iter().copied().filter(|&i| self.region[i as usize] == NONE).collect();
+            let mut r: Vec<u32> = c.iter().map(|&i| self.region[i as usize]).collect();
+            r.sort_unstable();
+            r.dedup();
+            if fac.count(&left) >= 4 || r.len() > 30 {
+                c.iter().for_each(|&i| busy[i as usize] = true);
+            }
+        }
+        for (s, tris) in sweeps(m, &busy, p) {
+            let size = self.sizes();
+            let mut hit: HashMap<u32, usize> = HashMap::new();
+            tris.iter().for_each(|&i| *hit.entry(self.region[i as usize]).or_default() += 1);
+            let left: Vec<u32> = tris.iter().copied().filter(|&i| self.region[i as usize] == NONE).collect();
+            let mut old = 6 * fac.count(&left);
+            hit.retain(|&r, n| r != NONE && 2 * *n > size[r as usize]);
+            old += hit.keys().map(|&r| cost(&self.surf[r as usize])).sum::<usize>();
+            if cost(&s) < old {
+                self.region.iter_mut().filter(|r| hit.contains_key(r)).for_each(|r| *r = NONE);
+                self.put((s, tris));
+            }
+        }
+        if !p.enabled[Freeform as usize] {
+            return;
+        }
+        // small special patches inside unrecognised areas are accidental
+        let mut rough = vec![false; m.t.len()];
+        for c in smooth_components(m, &self.free(), p.max_angle) {
+            if fac.count(&c) >= 4 {
+                c.iter().for_each(|&i| rough[i as usize] = true);
+            }
+        }
+        let c_max = (1.05 * p.max_angle).cos();
+        let size = self.sizes();
+        for _ in 0..3 {
+            let mut drop = vec![false; self.surf.len()];
+            let mut any = false;
+            for i in 0..m.t.len() {
+                let r = self.region[i];
+                if r == NONE || size[r as usize] >= 40 || !self.surf[r as usize].curved() {
+                    continue;
+                }
+                let touches = m.adj[i].iter().any(|&j| {
+                    j != NONE && rough[j as usize] && m.normal[i].dot(m.normal[j as usize]) > c_max
+                });
+                if touches {
+                    drop[r as usize] = true;
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+            for i in 0..m.t.len() {
+                if self.region[i] != NONE && drop[self.region[i] as usize] {
+                    self.region[i] = NONE;
+                    rough[i] = true;
+                }
+            }
+        }
+        if p.loose {
+            self.close_creases(m, p);
+        }
+        for g in freeform(m, fac, &self.free(), p) {
+            self.put(g);
+        }
+    }
+
+    /// Triangles that merely truncate a sharp edge are given to one of the
+    /// adjacent surfaces; the contour is later moved to their intersection.
+    fn close_creases(&mut self, m: &Mesh, p: &Params) {
+        for _ in 0..3 {
+            let mut change = Vec::new();
+            for i in 0..m.t.len() {
+                if self.region[i] != NONE {
+                    continue;
+                }
+                let mut near: Vec<u32> = m.t[i]
+                    .iter()
+                    .flat_map(|&v| &m.vt[m.vs[v as usize] as usize..m.vs[v as usize + 1] as usize])
+                    .map(|&j| self.region[j as usize])
+                    .filter(|&r| r != NONE)
+                    .collect();
+                near.sort_unstable();
+                near.dedup();
+                let on = m.tri(i).iter().all(|&q| near.iter().any(|&r| self.surf[r as usize].dist(q) <= p.tol));
+                if near.len() < 2 || !on {
+                    continue;
+                }
+                let fit = |r: u32| {
+                    let s = &self.surf[r as usize];
+                    s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i])
+                };
+                let best = m.adj[i]
+                    .iter()
+                    .filter(|&&j| j != NONE && self.region[j as usize] != NONE)
+                    .map(|&j| self.region[j as usize])
+                    .max_by(|&a, &b| fit(a).total_cmp(&fit(b)));
+                if let Some(r) = best.filter(|&r| fit(r) > 0.5) {
+                    change.push((i, r));
+                }
+            }
+            if change.is_empty() {
+                break;
+            }
+            change.into_iter().for_each(|(i, r)| self.region[i] = r);
+        }
+    }
+
+    /// Straightens jagged borders and removes splinters where the tolerance
+    /// allows it.
+    fn tidy(&mut self, m: &Mesh, p: &Params) {
+        for _ in 0..4 {
+            let mut changed = 0;
+            for i in 0..m.t.len() {
+                let own = self.region[i];
+                let nb = m.adj[i].map(|j| if j == NONE { NONE } else { self.region[j as usize] });
+                let Some(&r) = nb.iter().find(|&&r| {
+                    r != NONE && r != own && nb.iter().filter(|&&x| x == r).count() >= 2
+                }) else {
+                    continue;
+                };
+                let s = &self.surf[r as usize];
+                if m.tri(i).iter().all(|&q| s.dist(q) <= p.tol)
+                    && s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i]) > 0.7
+                {
+                    self.region[i] = r;
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Splits disconnected regions, removes empty ones.
+fn connected(m: &Mesh, region: Vec<u32>, surf: Vec<Surface>) -> (Vec<u32>, Vec<Surface>) {
+    let mut new = vec![NONE; region.len()];
+    let mut out = Vec::new();
+    for i in 0..region.len() {
+        if new[i] == NONE {
+            let c = m.flood(i as u32, usize::MAX, |_, j| region[j] == region[i]);
+            c.iter().for_each(|&j| new[j as usize] = out.len() as u32);
+            out.push(surf[region[i] as usize].clone());
+        }
+    }
+    (new, out)
+}
+
+/// Shortest decimal number within `tol` of `x`.
+fn nice(x: f64, tol: f64) -> f64 {
+    for d in -3..12 {
+        let f = 10f64.powi(d);
+        let r = (x * f).round() / f;
+        if (r - x).abs() <= tol {
+            return r + 0.0;
+        }
+    }
+    x
+}
+
+/// Snaps axes and dimensions to round values, lets separate patches of one
+/// surface share the same model and normalises cones.
+fn clean(surf: &mut [Surface], points: &[Vec<V3>], groups: &[Vec<u32>], p: &Params) {
+    let mut seen: HashMap<(Kind, [i64; 6]), Vec<usize>> = HashMap::new();
+    for i in 0..surf.len() {
+        if groups[i].len() > 1 && surf[i].kind < Extrusion {
+            surf[i] = snapped(&surf[i], &points[i], p);
+            let s = &surf[i];
+            let q = |x: f64, d: f64| (x.abs() / d).round() as i64;
+            let ax = if s.kind == Sphere { [0; 3] } else { s.z.0.map(|x| q(x, 0.01)) };
+            let sh = if s.kind == Plane { [q(s.c.dot(s.z), 0.1), 0, 0] } else { s.s.map(|x| q(x, 0.1)) };
+            let list = seen.entry((s.kind, [ax[0], ax[1], ax[2], sh[0], sh[1], sh[2]])).or_default();
+            match list.iter().take(50).find(|&&o| surf[o].max_dist(&points[i]) <= p.tol) {
+                Some(&o) => {
+                    let mut n = surf[o].clone();
+                    n.sign = s.sign * if s.kind == Plane { s.z.dot(n.z).signum() } else { 1.0 };
+                    surf[i] = n;
+                }
+                None => list.push(i),
+            }
+        }
+        if surf[i].kind == Cone {
+            // reference radius at the narrow end, never negative
+            let s = &mut surf[i];
+            let t = s.s[1].tan();
+            let h = range(&points[i], s.c, s.z)[0].max(-s.s[0] / t);
+            s.c += s.z * h;
+            s.s[0] = (s.s[0] + h * t).max(0.0);
+        }
+    }
+}
+
+fn snapped(s: &Surface, pts: &[V3], p: &Params) -> Surface {
+    let few: Vec<V3> = pts.iter().copied().step_by(pts.len() / 1500 + 1).collect();
+    let limit = (1.2 * s.max_dist(&few)).max(p.tol.min(4.0 * p.noise));
+    let mut best = s.clone();
+    let mut offer = |n: Surface| {
+        if n.max_dist(&few) <= limit {
+            best = n;
+        }
+        best.clone()
+    };
+    let near = |d: V3| {
+        let k = d.major();
+        let mut e = V3::ZERO;
+        e[k] = d[k].signum();
+        ((d - e).norm() < if p.loose { 0.02 } else { 0.004 }).then_some(e)
+    };
+    let mut cur = s.clone();
+    if s.kind != Sphere {
+        if let Some(e) = near(s.z) {
+            let mut n = s.clone();
+            n.z = e;
+            n.x = (s.x - e * s.x.dot(e)).unit();
+            if matches!(s.kind, EllipticCylinder | Ellipsoid) {
+                n.x = near(n.x).unwrap_or(n.x);
+            } else {
+                n.x = e.perpendicular();
+            }
+            n.y = e.cross(n.x);
+            cur = offer(n);
+        }
+    }
+    let step = limit.max(p.noise);
+    let mut n = cur;
+    n.c = V3(n.c.0.map(|x| nice(x, step)));
+    let mut cur = offer(n);
+    for k in 0..3 {
+        if cur.s[k] != 0.0 {
+            let mut n = cur;
+            n.s[k] =
+                if n.kind == Cone && k == 1 { nice(n.s[k].to_degrees(), 0.02).to_radians() } else { nice(n.s[k], step) };
+            cur = offer(n);
+        }
+    }
+    cur
+}
+
+/// Axes of rotational surfaces and centres of spheres and ellipsoids.
+///
+/// Coaxial surfaces share one axis covering all of them with some overhang, as
+/// on a technical drawing.
+fn construction(surf: &[Surface], points: &[Vec<V3>], tol: f64) -> Vec<Extra> {
+    struct Axis {
+        names: Vec<String>,
+        c: V3,
+        z: V3,
+        r: [f64; 2],
+    }
+    let mut axes: Vec<Axis> = Vec::new();
+    let mut centres: Vec<(String, V3)> = Vec::new();
+    for (s, p) in surf.iter().zip(points) {
+        if matches!(s.kind, Sphere | Ellipsoid) && !centres.iter().any(|c| (c.1 - s.c).norm() <= 2.0 * tol) {
+            centres.push((format!("centre of {}", describe(s)), s.c));
+        }
+        if !matches!(s.kind, Cylinder | Cone | Torus | EllipticCylinder | Ellipsoid | Revolution | Helical) {
+            continue;
+        }
+        let r = range(p, s.c, s.z);
+        let ends = r.map(|h| s.c + s.z * h);
+        let same = axes
+            .iter_mut()
+            .find(|a| ends.iter().all(|&q| (q - a.c - a.z * (q - a.c).dot(a.z)).norm() <= 2.0 * tol));
+        match same {
+            Some(a) => {
+                for q in ends {
+                    let h = (q - a.c).dot(a.z);
+                    a.r = [a.r[0].min(h), a.r[1].max(h)];
+                }
+                let n = describe(s);
+                if a.names.len() < 4 && !a.names.contains(&n) {
+                    a.names.push(n);
+                }
+            }
+            None => axes.push(Axis { names: vec![describe(s)], c: s.c, z: s.z, r }),
+        }
+    }
+    let line = axes.into_iter().map(|a| {
+        let over = 0.1 * (a.r[1] - a.r[0]) + 10.0 * tol;
+        Extra::Axis {
+            label: format!("axis of {}", a.names.join(", ")),
+            a: a.c + a.z * (a.r[0] - over),
+            b: a.c + a.z * (a.r[1] + over),
+        }
+    });
+    line.chain(centres.into_iter().map(|(label, p)| Extra::Point { label, p })).collect()
+}
