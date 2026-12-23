@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import stl2step
+from examples import implicit_screw
 from stl2step import Options, convert, stlio
 from tests.conftest import EXAMPLES, RESOURCES, box
 
@@ -126,3 +127,18 @@ def test_useless_options_are_rejected(bad):
 
 def test_version():
     assert re.fullmatch(r"\d+\.\d+\.\d+.*", stl2step.__version__)
+
+
+def test_dented_thread_leaves_no_face_without_contour():
+    """Single facets inside a thread once became planes without a contour."""
+    tri = implicit_screw.tilted(implicit_screw.screw_mesh())
+    rng = np.random.default_rng(2)
+    v, index = np.unique(tri.reshape(-1, 3).round(9), axis=0, return_inverse=True)
+    k = rng.choice(len(v), 60, replace=False)
+    v[k] += rng.normal(size=(60, 3)) * 0.03 / 1.7
+    r = convert(v[index.reshape(-1)].reshape(-1, 3, 3), Options(tolerance=0.005))
+    # closed curves: only the two rims, each seen from both of its faces
+    ends = dict(re.findall(r"#(\d+)=EDGE_CURVE\('',(#\d+,#\d+),", r.step))
+    closed = {k for k, e in ends.items() if len(set(e.split(","))) == 1}
+    oriented = re.findall(r"ORIENTED_EDGE\('',\*,\*,#(\d+),", r.step)
+    assert sum(e in closed for e in oriented) <= 4

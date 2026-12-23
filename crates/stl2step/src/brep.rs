@@ -692,6 +692,8 @@ impl<'a> Builder<'a> {
             let c = Curve::Line { a: self.out.vertices[a], b: self.out.vertices[b] };
             return vec![self.edge(a, b, c)];
         }
+        // the ring around a single crumb would collapse on the intersection
+        let care = if self.p.loose && ch.ring && n <= 5 { 3 } else { care };
         let mut pts: Vec<V3> = ch.seq.iter().map(|&i| if care < 3 { self.moved(i, &ids) } else { self.m.v[i as usize] }).collect();
         let ends = (!ch.ring).then(|| (self.vertex(ch.seq[0]), self.vertex(ch.seq[n - 1])));
         if let Some((a, b)) = ends {

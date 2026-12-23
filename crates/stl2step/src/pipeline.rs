@@ -155,6 +155,9 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     let tol = p.tol;
     let mut round = 0;
     let (region, mut surf, groups, points, brep) = loop {
+        if p.loose {
+            seg.swallow(&m, &p);
+        }
         let (region, mut surf) = connected(&m, seg.region.clone(), seg.surf.clone());
         let mut groups = vec![Vec::new(); surf.len()];
         region.iter().enumerate().for_each(|(i, &r)| groups[r as usize].push(i as u32));
@@ -182,6 +185,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         }
     }
     for (s, q) in surf.iter_mut().zip(&points) {
+        turn_seam(s, q);
         if let Some(f) = s.field.clone() {
             let q: Vec<V3> = q.iter().map(|&q| s.local(q)).collect();
             let ext = |k: usize| q.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |r, q| [r[0].min(q[k]), r[1].max(q[k])]);
@@ -594,6 +598,32 @@ impl Segmentation {
         }
     }
 
+    /// Surrounded crumbs of a few facets join the surface around them.
+    fn swallow(&mut self, m: &Mesh, p: &Params) {
+        let mut own: Vec<Vec<u32>> = vec![Vec::new(); self.surf.len()];
+        let regions = connected(m, self.region.clone(), self.surf.clone()).0;
+        own.resize(regions.iter().max().map_or(0, |&r| r as usize + 1), Vec::new());
+        regions.iter().enumerate().for_each(|(i, &r)| own[r as usize].push(i as u32));
+        for g in own.iter().filter(|g| (1..=4).contains(&g.len())) {
+            let r = self.region[g[0] as usize];
+            if self.fixed[r as usize] {
+                continue;
+            }
+            let mut around: Vec<u32> = g
+                .iter()
+                .flat_map(|&i| m.adj[i as usize])
+                .map(|j| if j == NONE { NONE } else { self.region[j as usize] })
+                .filter(|&x| x != r)
+                .collect();
+            around.sort_unstable();
+            around.dedup();
+            let &[a] = &around[..] else { continue };
+            if a != NONE && m.points(g).iter().all(|&q| self.surf[a as usize].dist(q) <= 8.0 * p.tol) {
+                g.iter().for_each(|&i| self.region[i as usize] = a);
+            }
+        }
+    }
+
     /// Straightens jagged borders and removes splinters where the tolerance
     /// allows it.
     fn tidy(&mut self, m: &Mesh, p: &Params) {
@@ -619,6 +649,30 @@ impl Segmentation {
                 break;
             }
         }
+    }
+}
+
+/// Turns the seam of a rotational surface into the gap its points leave.
+fn turn_seam(s: &mut Surface, points: &[V3]) {
+    if !matches!(s.kind, Cylinder | Cone | Torus | Revolution) || points.is_empty() {
+        return;
+    }
+    let mut a: Vec<f64> = points.iter().map(|&p| s.local(p)).map(|q| q[1].atan2(q[0]).rem_euclid(2.0 * PI)).collect();
+    a.sort_by(f64::total_cmp);
+    let last = a[a.len() - 1];
+    let least = 0.05;
+    if a[0] > least && last < 2.0 * PI - least {
+        return;
+    }
+    let (mut wide, mut mid) = (a[0] + 2.0 * PI - last, 0.5 * (a[0] + last) + PI);
+    for w in a.windows(2) {
+        if w[1] - w[0] > wide {
+            (wide, mid) = (w[1] - w[0], 0.5 * (w[0] + w[1]));
+        }
+    }
+    if wide > 2.0 * least {
+        s.x = (s.x * mid.cos() + s.y * mid.sin()).unit();
+        s.y = s.z.cross(s.x);
     }
 }
 

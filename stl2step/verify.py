@@ -102,7 +102,7 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patie
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.gp import gp_Pnt
     from OCP.GProp import GProp_GProps
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS_Compound, TopoDS_Face
 
@@ -138,11 +138,15 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patie
     vol = measure(BRepGProp.VolumeProperties_s, solids, False, False, True)
     area = measure(BRepGProp.SurfaceProperties_s, [only], False, True)
 
+    # a face that lost its contour is shown as an endless sheet
+    endless = sum(not any(True for _ in _explore(f, TopAbs_EDGE)) for f in faces)
+    unmeshed = 0
     nodes, elements, count = [], [], 0
     for f in faces:
         loc = TopLoc_Location()
         tr = BRep_Tool.Triangulation_s(f if isinstance(f, TopoDS_Face) else _to_face(f), loc)
         if tr is None:
+            unmeshed += 1
             continue
         for i in range(1, tr.NbNodes() + 1):
             q = tr.Node(i).Transformed(loc.Transformation())
@@ -218,6 +222,14 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patie
     p = out.problems
     if not out.valid:
         p.append("OpenCASCADE reports an invalid shape")
+    if endless:
+        p.append(f"{endless} faces without contour")
+    if unmeshed > endless:
+        p.append(f"{unmeshed - endless} faces cannot be displayed")
+    if len(nodes):
+        beyond = np.maximum(mesh.v.min(axis=0) - nodes, nodes - mesh.v.max(axis=0)).max()
+        if beyond > lim.distance + 1.8 * sag:
+            p.append(f"STEP faces reach {beyond:.3g} beyond the part")
     if mesh.closed and not solids:
         p.append("mesh is closed but the STEP file contains no solid")
     if mesh.closed and abs(vol - mesh.volume()) > lim.volume:

@@ -141,6 +141,17 @@ pub fn merge(m: &Mesh, start: Vec<Candidate>, p: &Params) -> Vec<Candidate> {
         .collect()
 }
 
+/// Contours of a freeform patch must not pass the apex of a cone closely: the
+/// surface is not smooth there.
+fn clear_of_apex(s: &Surface, m: &Mesh, tris: &[u32]) -> bool {
+    if s.kind != Cone {
+        return true;
+    }
+    let r: Vec<f64> = m.points(tris).into_iter().map(|p| s.local(p)).map(|q| q[0].hypot(q[1])).collect();
+    let (lo, hi) = r.iter().fold((f64::INFINITY, 0.0), |(a, b): (f64, f64), &r| (a.min(r), b.max(r)));
+    lo > 0.3 * hi
+}
+
 /// Replaces a freeform patch by a special surface if one fits as well.
 fn special(m: &Mesh, g: Patch, p: &Params) -> Patch {
     if g.0.kind != Freeform {
@@ -151,7 +162,7 @@ fn special(m: &Mesh, g: Patch, p: &Params) -> Patch {
         if !p.enabled[k as usize] || (k == Torus && g.1.len() < 40) {
             continue;
         }
-        if let Some(s) = fit_patch(k, m, &g.1, p).filter(|s| has_evidence(s, m, &g.1, p.tol)) {
+        if let Some(s) = fit_patch(k, m, &g.1, p).filter(|s| has_evidence(s, m, &g.1, p.tol) && clear_of_apex(s, m, &g.1)) {
             return (s, g.1);
         }
     }
