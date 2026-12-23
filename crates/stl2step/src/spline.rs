@@ -294,7 +294,8 @@ impl Spline<2> {
     pub fn extend(&mut self, keep_positive: bool) {
         let n = self.nodes.len();
         let d = 0.02 * (self.nodes[n - 1].u - self.nodes[0].u);
-        for (at, sign) in [(0, -1.0), (n - 1, 1.0)] {
+        // the far end first, inserting at the front shifts the indices
+        for (at, sign) in [(n - 1, 1.0), (0, -1.0)] {
             let mut q = self.nodes[at];
             q.p = std::array::from_fn(|k| q.p[k] + sign * d * q.t[k]);
             q.u += sign * d;
@@ -422,4 +423,21 @@ pub fn order_points(q: &[[f64; 2]], cells: usize) -> Option<(Vec<[f64; 2]>, bool
         .collect();
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     Some((out.into_iter().map(|e| e.1).collect(), closed, k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_keeps_nodes_sorted_and_curve_unchanged() {
+        let q: Vec<[f64; 2]> = (0..30).map(|i| [0.1 * i as f64, (0.1 * i as f64).sin()]).collect();
+        let a = Spline::interpolate(&q, false);
+        let mut b = a.clone();
+        b.extend(false);
+        assert_eq!(b.nodes.len(), a.nodes.len() + 2);
+        assert!(b.nodes.windows(2).all(|w| w[0].u < w[1].u));
+        assert_eq!(b.nodes[1].p, a.nodes[0].p);
+        assert_eq!(b.nodes[a.nodes.len()].p, a.nodes[a.nodes.len() - 1].p);
+    }
 }

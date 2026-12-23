@@ -121,7 +121,7 @@ fn certain_plane(m: &Mesh, id: &[u32], tris: &[u32], p: &Params) -> bool {
     let c_max = (1.05 * p.max_angle).cos();
     let s = tris[0] as usize;
     let f = Surface::new(Plane, m.tri(s)[0], m.normal[s]);
-    let (mut total, mut around, mut smooth) = (0.0, 0.0, 0);
+    let (mut total, mut around, mut smooth, mut bend) = (0.0, 0.0, 0, 0.0);
     let mut q = Vec::with_capacity(3 * tris.len());
     for &i in tris {
         let i = i as usize;
@@ -132,9 +132,16 @@ fn certain_plane(m: &Mesh, id: &[u32], tris: &[u32], p: &Params) -> bool {
             let j = m.adj[i][k] as usize;
             if m.adj[i][k] != NONE && id[j] != id[i] && m.normal[i].dot(m.normal[j]) > c_max {
                 around += m.area[j];
+                let gap = (m.centroid[i] - m.centroid[j]).norm();
+                bend += m.normal[i].dot(m.normal[j]).min(1.0).acos() / gap.max(1e-12);
                 smooth += 1;
             }
         }
+    }
+    // If the patch were as curved as its surroundings, would we notice?  Near
+    // the pole of an ellipsoid many facets are flat within the noise.
+    if smooth > 0 && bend / smooth as f64 * total / 8.0 < 20.0 * p.noise {
+        return false;
     }
     (smooth == 0 || total * smooth as f64 >= 4.0 * around) && hull_corners(&mut q, 2.0 * p.noise) >= 5
 }
@@ -151,8 +158,15 @@ pub fn is_member(s: &Surface, m: &Mesh, i: usize, tol: f64, max_angle: f64) -> b
         }
         *n = e.1;
     }
+    // slivers between dense points of a trimmed border may be tilted a lot
     let slack = (2.0 * tol / m.height[i]).min(1.0).asin();
-    let lim = if s.kind == Plane { 0.02 } else { 0.55 * max_angle } + slack;
+    let [a, b, c] = m.tri(i);
+    let long = (b - a).norm().max((c - b).norm()).max((a - c).norm());
+    let lim = match s.kind {
+        Plane => 0.02 + slack,
+        _ if m.height[i] < 0.1 * long => 1.2,
+        _ => (1.3 * max_angle).min(0.7) + slack,
+    };
     let mean = (n[0] + n[1] + n[2]).unit();
     if s.sign * mean.dot(m.normal[i]) < lim.min(1.2).cos() {
         return false;

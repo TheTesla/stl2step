@@ -34,6 +34,7 @@ from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeSphere,
     BRepPrimAPI_MakeTorus,
 )
+from OCP.BRepTools import BRepTools
 from OCP.GeomAPI import GeomAPI_Interpolate
 from OCP.gp import (
     gp_Ax1,
@@ -344,15 +345,23 @@ EXAMPLES = [
 
 def exact(shape):
     """Volume, area and number of faces of the CAD model."""
-    vol, area = GProp_GProps(), GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, vol, 1e-7)
-    BRepGProp.SurfaceProperties_s(shape, area, 1e-7)
+    def measure(function, *flags):
+        a, b = GProp_GProps(), GProp_GProps()
+        function(shape, a, 1e-7)
+        function(shape, b, *flags)
+        # the analytic integration fails silently on some spline surfaces
+        good = abs(a.Mass() - b.Mass()) < 1e-3 * abs(b.Mass())
+        return abs(a.Mass() if good else b.Mass())
+
+    BRepMesh_IncrementalMesh(shape, 0.003, False, 0.06, True)
+    vol = measure(BRepGProp.VolumeProperties_s, False, False, True)
+    area = measure(BRepGProp.SurfaceProperties_s, False, True)
     n = 0
     ex = TopExp_Explorer(shape, TopAbs_FACE)
     while ex.More():
         n += 1
         ex.Next()
-    return {"volume": abs(vol.Mass()), "area": area.Mass(), "faces": n}
+    return {"volume": vol, "area": area, "faces": n}
 
 
 def main():
@@ -362,6 +371,7 @@ def main():
     for make in EXAMPLES:
         shape = make()
         info[make.__name__] = {"description": make.__doc__, **exact(shape)}
+        BRepTools.Clean_s(shape)
         BRepMesh_IncrementalMesh(shape, 0.02, False, math.radians(12), False)
         w = StlAPI_Writer()
         w.ASCIIMode = False

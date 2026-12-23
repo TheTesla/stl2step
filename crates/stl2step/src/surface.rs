@@ -238,6 +238,10 @@ impl Surface {
             Plane => true,
             Cone => (0.005..1.565).contains(&b.abs()) && a.abs() < lim,
             Torus => lo < b && b < a && a < lim,
+            // extremely long ellipsoids imitate other surfaces
+            Ellipsoid | EllipticCylinder => {
+                self.s[..self.kind.shapes()].iter().all(|&s| lo < s && s < 2.0 * size)
+            }
             k => self.s[..k.shapes()].iter().all(|&s| lo < s && s < lim),
         }
     }

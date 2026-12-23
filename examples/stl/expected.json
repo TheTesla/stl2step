@@ -20,7 +20,7 @@
  "elliptic_plate": {
   "description": "Plate with elliptic outline and elliptic hole.",
   "volume": 8821.689717022957,
-  "area": 4184.432142027208,
+  "area": 4208.075851609716,
   "faces": 4
  },
  "countersunk_plate": {
@@ -91,7 +91,7 @@
  },
  "cam": {
   "description": "Cam disc with closed free-form outline and keyed bore.",
-  "volume": 9532.476571747498,
+  "volume": 9444.281035807326,
   "area": 3725.5213043552926,
   "faces": 8
  },

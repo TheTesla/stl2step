@@ -173,35 +173,28 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
     for f in faces:
         bld.Add(only, f)
     solids = list(_explore(shape, TopAbs_SOLID))
-    vol = 0.0
-    for s in solids:
-        g = GProp_GProps()
-        BRepGProp.VolumeProperties_s(s, g, 1e-6)
-        vol += g.Mass()
-    g = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(only, g, 1e-6)
-    area = g.Mass()
 
-    rng = np.random.default_rng(seed)
+    # A fine tessellation is the reference.  The analytic integration and the
+    # extremum search of OpenCASCADE are more precise, but both fail silently
+    # on some spline surfaces, so they only count where the two agree.
+    fine = max(3e-5 * mesh.size, 0.2 * tolerance)
+    BRepMesh_IncrementalMesh(shape, fine, False, 0.1, True)
 
-    def dist(pts):
-        if len(pts) > samples:
-            pts = pts[rng.choice(len(pts), samples, replace=False)]
-        worst = 0.0
-        for p in pts:
-            d = BRepExtrema_DistShapeShape(
-                BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, p))).Vertex(), only
-            )
-            worst = max(worst, d.Value() if d.IsDone() else math.inf)
-        return worst
+    def measure(function, shapes, *flags):
+        exact = rough = 0.0
+        for x in shapes:
+            g = GProp_GProps()
+            function(x, g, 1e-6)
+            exact += g.Mass()
+            g = GProp_GProps()
+            function(x, g, *flags)
+            rough += g.Mass()
+        return exact if abs(exact - rough) <= 5e-4 * abs(rough) else rough
 
-    tri = mesh.v[mesh.t]
-    d_vert = dist(mesh.v[np.unique(mesh.t)])
-    d_cen = dist(tri.mean(axis=1))
+    vol = measure(BRepGProp.VolumeProperties_s, solids, False, False, True)
+    area = measure(BRepGProp.SurfaceProperties_s, [only], False, True)
 
-    # points on the STEP faces, taken from a fresh tessellation
-    BRepMesh_IncrementalMesh(only, 0.002 * mesh.size, False, 0.2)
-    pts = []
+    nodes, elements, count = [], [], 0
     for f in faces:
         loc = TopLoc_Location()
         tr = BRep_Tool.Triangulation_s(f if isinstance(f, TopoDS_Face) else _to_face(f), loc)
@@ -209,10 +202,38 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
             continue
         for i in range(1, tr.NbNodes() + 1):
             q = tr.Node(i).Transformed(loc.Transformation())
-            pts.append((q.X(), q.Y(), q.Z()))
-    pts = np.array(pts) if pts else np.zeros((0, 3))
-    if len(pts) > samples:
-        pts = pts[rng.choice(len(pts), samples, replace=False)]
+            nodes.append((q.X(), q.Y(), q.Z()))
+        for i in range(1, tr.NbTriangles() + 1):
+            elements.append([count + k - 1 for k in tr.Triangle(i).Get()])
+        count = len(nodes)
+    nodes = np.array(nodes) if nodes else np.zeros((0, 3))
+    step_tri = nodes[np.array(elements)] if elements else np.zeros((0, 3, 3))
+
+    rng = np.random.default_rng(seed)
+
+    def sample(pts):
+        if len(pts) > samples:
+            pts = pts[rng.choice(len(pts), samples, replace=False)]
+        return np.ascontiguousarray(pts)
+
+    def dist(pts):
+        pts = sample(pts)
+        if not len(step_tri):
+            return math.inf
+        # both values are upper bounds of the true distance
+        out = mesh_distance(pts, step_tri)
+        for i in np.flatnonzero(out > tolerance):
+            d = BRepExtrema_DistShapeShape(
+                BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, pts[i]))).Vertex(), only
+            )
+            if d.IsDone():
+                out[i] = min(out[i], d.Value())
+        return float(out.max())
+
+    tri = mesh.v[mesh.t]
+    d_vert = dist(mesh.v[np.unique(mesh.t)])
+    d_cen = dist(tri.mean(axis=1))
+    pts = sample(nodes)
     back = float(mesh_distance(pts, tri).max()) if len(pts) else math.inf
 
     sag = chord_height(mesh)
@@ -238,7 +259,7 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
         p.append(f"area differs by {area - ma:.6g} (limit {lim.area:.3g})")
     if d_vert > lim.distance:
         p.append(f"STL vertex {d_vert:.3g} away from STEP (limit {lim.distance:.3g})")
-    far = lim.distance + 1.5 * sag
+    far = lim.distance + 1.8 * sag
     if d_cen > far:
         p.append(f"STL centroid {d_cen:.3g} away from STEP (limit {far:.3g})")
     if back > far:

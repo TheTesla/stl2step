@@ -8,6 +8,7 @@ use crate::segment::{flatten, segment, smooth_components, Facets, Params, Patch}
 use crate::step::{self, describe, Extra};
 use crate::surface::{Surface, *};
 use std::collections::{BTreeMap, HashMap};
+use std::f64::consts::PI;
 use std::time::Instant;
 
 /// Conversion settings.
@@ -376,6 +377,7 @@ fn clean(surf: &mut [Surface], points: &[Vec<V3>], groups: &[Vec<u32>], p: &Para
                 None => list.push(i),
             }
         }
+        place_seam(&mut surf[i], &points[i]);
         if surf[i].kind == Cone {
             // reference radius at the narrow end, never negative
             let s = &mut surf[i];
@@ -384,6 +386,63 @@ fn clean(surf: &mut [Surface], points: &[Vec<V3>], groups: &[Vec<u32>], p: &Para
             s.c += s.z * h;
             s.s[0] = (s.s[0] + h * t).max(0.0);
         }
+    }
+}
+
+/// Turns the local frame so that seam and poles stay outside of the patch;
+/// importers have trouble with contours crossing them.
+fn place_seam(s: &mut Surface, pts: &[V3]) {
+    let gap = |s: &Surface| -> (f64, f64) {
+        // widest angular gap: centre and width
+        let mut u: Vec<f64> = pts
+            .iter()
+            .map(|&p| s.local(p))
+            .filter(|q| q[0].hypot(q[1]) > 1e-3 * s.s[0].max(s.s[1]))
+            .map(|q| q[1].atan2(q[0]))
+            .collect();
+        u.sort_by(f64::total_cmp);
+        let Some(&first) = u.first() else { return (0.0, 0.0) };
+        let mut best = (PI, first + 2.0 * PI - u[u.len() - 1]);
+        best.0 = first - 0.5 * best.1;
+        for w in u.windows(2) {
+            if w[1] - w[0] > best.1 {
+                best = (0.5 * (w[0] + w[1]), w[1] - w[0]);
+            }
+        }
+        best
+    };
+    match s.kind {
+        Cylinder | Cone | Sphere | Torus => {
+            let (u, w) = gap(s);
+            if w > 0.5 {
+                let (sn, cs) = u.sin_cos();
+                (s.x, s.y) = (s.x * cs + s.y * sn, s.y * cs - s.x * sn);
+            }
+        }
+        Ellipsoid => {
+            let mut best = (-1.0, s.clone());
+            for k in 0..3 {
+                let ax = [s.x, s.y, s.z];
+                let mut t = s.clone();
+                (t.x, t.y, t.z) = (ax[k], ax[(k + 1) % 3], ax[(k + 2) % 3]);
+                t.s = [s.s[k], s.s[(k + 1) % 3], s.s[(k + 2) % 3]];
+                for _ in 0..4 {
+                    // free angle around the seam at +x
+                    let clear = pts
+                        .iter()
+                        .map(|&p| t.local(p))
+                        .map(|q| q[1].atan2(q[0]).abs())
+                        .fold(f64::INFINITY, f64::min);
+                    if clear > best.0 + 1e-6 {
+                        best = (clear, t.clone());
+                    }
+                    (t.x, t.y) = (t.y, -t.x);
+                    t.s.swap(0, 1);
+                }
+            }
+            *s = best.1;
+        }
+        _ => {}
     }
 }
 
