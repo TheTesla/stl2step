@@ -5,7 +5,7 @@ use crate::general::{cost, freeform, sweeps, FACET};
 use crate::linalg::V3;
 use crate::merge::{merge, Candidate};
 use crate::mesh::{Mesh, NONE};
-use crate::segment::{flatten, segment, smooth_components, Facets, Params, Patch};
+use crate::segment::{fit_patch, flatten, grow, has_evidence, segment, smooth_components, Facets, Params, Patch};
 use crate::step::{self, describe, Extra};
 use crate::surface::{Surface, *};
 use std::collections::{BTreeMap, HashMap};
@@ -123,6 +123,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         lap("merging");
         seg.sweep(&m, &fac, &p);
         seg.absorb(&m, &p);
+        seg.specialise(&m, &p);
         lap("tolerant sweeps");
         for g in flatten(&m, &fac, &mut seg.free(), &exact) {
             seg.put(g);
@@ -186,6 +187,11 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     }
     for (s, q) in surf.iter_mut().zip(&points) {
         turn_seam(s, q);
+        if s.kind == Extrusion {
+            // the profile may lie anywhere along the direction
+            let [a, b] = range(q, s.c, s.z);
+            s.c += s.z * (0.5 * (a + b));
+        }
         if let Some(f) = s.field.clone() {
             let q: Vec<V3> = q.iter().map(|&q| s.local(q)).collect();
             let ext = |k: usize| q.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |r, q| [r[0].min(q[k]), r[1].max(q[k])]);
@@ -485,6 +491,119 @@ impl Segmentation {
                 break;
             }
             self.region.iter_mut().filter(|r| **r != NONE).for_each(|r| *r = into[*r as usize]);
+        }
+    }
+
+    /// Large extrusions that are walls with rounded edges become planes and
+    /// cylinders.  This takes more faces, but the special description is the
+    /// one a designer expects.
+    fn specialise(&mut self, m: &Mesh, p: &Params) {
+        const LEAST: usize = 100;
+        for k in 0..self.surf.len() {
+            let own: Vec<u32> = (0..m.t.len() as u32).filter(|&i| self.region[i as usize] == k as u32).collect();
+            if self.surf[k].kind != Extrusion || self.fixed[k] || own.len() < 2 * LEAST {
+                continue;
+            }
+            let area = |t: &[u32]| t.iter().map(|&i| m.area[i as usize]).sum::<f64>();
+            let whole = area(&own);
+            // planes may also take over planes and extrusions around
+            let mut free: Vec<bool> = self
+                .region
+                .iter()
+                .map(|&r| r != NONE && !self.fixed[r as usize] && matches!(self.surf[r as usize].kind, Plane | Extrusion))
+                .collect();
+            let mut left = own.clone();
+            let mut found: Vec<Patch> = Vec::new();
+            let (x, y) = (self.surf[k].x, self.surf[k].y);
+            let mut failed: Vec<usize> = Vec::new();
+            for _ in 0..12 {
+                // most frequent direction of the normals
+                const BINS: usize = 180;
+                let bin = |i: u32| {
+                    let n = m.normal[i as usize];
+                    ((n.dot(y).atan2(n.dot(x)) / (2.0 * PI)).rem_euclid(1.0) * BINS as f64) as usize % BINS
+                };
+                let mut sum = [0.0; BINS];
+                left.iter().for_each(|&i| sum[bin(i)] += m.area[i as usize]);
+                failed.iter().for_each(|&b| sum[b] = 0.0);
+                let best = (0..BINS).max_by(|&a, &b| sum[a].total_cmp(&sum[b])).unwrap();
+                let near = |i: u32| (bin(i) + BINS + 1 - best) % BINS <= 2;
+                let Some(&seed) = left.iter().filter(|&&i| bin(i) == best).nth(left.iter().filter(|&&i| bin(i) == best).count() / 2)
+                else {
+                    break;
+                };
+                if sum[best] < 0.02 * whole {
+                    break;
+                }
+                let start = m.flood(seed, usize::MAX, |_, j| self.region[j] == k as u32 && free[j] && near(j as u32));
+                let mut s = crate::surface::plane(&m.points(&start));
+                s.sign = s.z.dot(m.normal[seed as usize]).signum();
+                let g = grow(s, m, seed, &free, p);
+                if g.1.len() < LEAST || area(&g.1) < 0.1 * whole {
+                    failed.push(best);
+                    continue;
+                }
+                g.1.iter().for_each(|&i| free[i as usize] = false);
+                left.retain(|&i| free[i as usize]);
+                found.push(g);
+            }
+            if found.is_empty() {
+                continue;
+            }
+            // the rounded parts grow from their core
+            let flat: Vec<V3> = found.iter().map(|g| g.0.z * g.0.sign).collect();
+            let core = |i: usize| flat.iter().all(|n| n.dot(m.normal[i]) < 0.92);
+            let mut rest = vec![false; m.t.len()];
+            left.iter().filter(|&&i| core(i as usize)).for_each(|&i| rest[i as usize] = true);
+            for &i in &left {
+                if !p.enabled[Cylinder as usize] || !rest[i as usize] {
+                    continue;
+                }
+                let c = m.flood(i, usize::MAX, |_, j| rest[j]);
+                c.iter().for_each(|&j| rest[j as usize] = false);
+                // single vertices may stray, growing sorts them out
+                let rough = Params { tol: 8.0 * p.tol, ..*p };
+                if let Some(s) = fit_patch(Cylinder, m, &c, &rough) {
+                    let near = |i: &&u32| m.tri(**i as usize).iter().all(|&q| s.dist(q) <= p.tol);
+                    let Some(&seed) = c.iter().filter(near).nth(c.iter().filter(near).count() / 2) else { continue };
+                    let g = grow(s.clone(), m, seed, &free, p);
+                    if g.1.len() >= LEAST / 2 && 2 * g.1.len() >= c.len() && has_evidence(&g.0, m, &g.1, p.tol) {
+                        g.1.iter().for_each(|&i| free[i as usize] = false);
+                        found.push(g);
+                    }
+                }
+            }
+            let own: std::collections::HashSet<u32> = own.into_iter().collect();
+            let special: f64 = found.iter().flat_map(|g| &g.1).filter(|i| own.contains(i)).map(|&i| m.area[i as usize]).sum();
+            if special > 0.35 * whole {
+                let first = self.surf.len() as u32;
+                found.into_iter().for_each(|g| self.put(g));
+                self.bridge(m, p, k as u32, first);
+            }
+        }
+    }
+
+    /// Triangles of region `k` across a tangential contour go to the closer one
+    /// of the new surfaces from `first` on.
+    fn bridge(&mut self, m: &Mesh, p: &Params, k: u32, first: u32) {
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for i in (0..m.t.len()).filter(|&i| self.region[i] == k) {
+                let near = m.adj[i].iter().filter(|&&j| j != NONE).map(|&j| self.region[j as usize]).filter(|&r| r != NONE && r != k);
+                // the surfaces around may be older ones of an earlier split
+                let near: Vec<u32> = near.filter(|&r| r >= first || matches!(self.surf[r as usize].kind, Plane | Cylinder)).collect();
+                let off = |r: u32| self.surf[r as usize].dist(m.centroid[i]);
+                let fits = |r: &u32| self.surf[*r as usize].sign * self.surf[*r as usize].eval(m.centroid[i]).1.dot(m.normal[i]) > 0.9;
+                if let Some(&r) = near.iter().filter(|r| fits(r)).min_by(|&&a, &&b| off(a).total_cmp(&off(b))) {
+                    if off(r) <= 4.0 * p.tol {
+                        next.push((i, r));
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            next.into_iter().for_each(|(i, r)| self.region[i] = r);
         }
     }
 

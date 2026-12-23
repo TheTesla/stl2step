@@ -172,6 +172,21 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                 again |= pinned.insert(seq[0]) | pinned.insert(seq[seq.len() - 1]);
             }
         }
+        // so are contours that leave their surface
+        let stray: HashSet<usize> = b
+            .out
+            .faces
+            .par_iter()
+            .filter(|f| surf[f.surface].curved())
+            .flat_map_iter(|f| b.out.stray_edges(f, &surf[f.surface], 8.0 * p.tol))
+            .map(|e| chain_of[e])
+            .collect();
+        for c in stray {
+            if care[c] < 3 {
+                care[c] += 1;
+                again = true;
+            }
+        }
         if !again {
             let mut out = b.out;
             out.drop_slivers(2.0 * p.tol);
