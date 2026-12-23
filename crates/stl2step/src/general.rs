@@ -417,7 +417,15 @@ fn finish(seed: u32, k: Motion, tris: Vec<u32>, known: bool, m: &Mesh, free: &[b
     s.sign = orientation(&s, m, &tris);
     // a sweep must repeat its profile, otherwise any patch would qualify
     let n = positions(&s, &pts, p.tol).min(s.profile.as_ref()?.nodes.len());
-    (pts.len() >= 2 * n).then_some((s, tris))
+    // Motions with many degrees of freedom fit almost any small patch of a
+    // blend, so they need more evidence.
+    let least = match (s.kind, p.loose) {
+        (Helical, true) => 250,
+        (Helical, false) => 60,
+        (Revolution, true) => 80,
+        _ => 12,
+    };
+    (pts.len() >= 2 * n && tris.len() >= least).then_some((s, tris))
 }
 
 /// Motions that many triangles of the whole part agree with.
@@ -722,7 +730,8 @@ pub fn height_field(
         let cells = ext.map(|e| ((e / h - 1e-9).ceil() as usize).max(1));
         let row = cells[1] + 3;
         let dim = (cells[0] + 3) * row;
-        if dim > pts.len() + 16 {
+        // as many unknowns as points would only reproduce the noise
+        if dim > pts.len() / 2 + 16 {
             return None;
         }
         let mut f = HeightField { net: vec![0.0; dim], cells, origin, step: [ext[0] / cells[0] as f64, ext[1] / cells[1] as f64] };
@@ -740,37 +749,42 @@ pub fn height_field(
                 }
             }
         }
-        // thin plate like smoothing, far weaker than the data
-        let eps = 1e-6 * q.len() as f64 / dim as f64;
-        for i in 0..cells[0] + 3 {
-            for j in 0..row {
-                let c = i * row + j;
-                a[c * w] += 1e-6 * eps;
-                for (stride, ok) in [(row, i + 2 < cells[0] + 3), (1, j + 2 < row)] {
-                    if ok {
-                        for (x, wx) in [(0, 1.0), (1, -2.0), (2, 1.0)] {
-                            for (y, wy) in [(0, 1.0), (1, -2.0), (2, 1.0)] {
-                                if y >= x {
-                                    a[(c + x * stride) * w + (y - x) * stride] += eps * wx * wy;
+        // Thin plate like smoothing: the stiffest surface within the tolerance,
+        // weakly supported cells would swing otherwise.
+        let mut e = f64::INFINITY;
+        for stiff in [1e-2, 1e-4, 1e-6] {
+            let (mut a, mut f) = (a.clone(), f.clone());
+            let eps = stiff * q.len() as f64 / dim as f64;
+            for i in 0..cells[0] + 3 {
+                for j in 0..row {
+                    let c = i * row + j;
+                    a[c * w] += 1e-6 * eps;
+                    for (stride, ok) in [(row, i + 2 < cells[0] + 3), (1, j + 2 < row)] {
+                        if ok {
+                            for (x, wx) in [(0, 1.0), (1, -2.0), (2, 1.0)] {
+                                for (y, wy) in [(0, 1.0), (1, -2.0), (2, 1.0)] {
+                                    if y >= x {
+                                        a[(c + x * stride) * w + (y - x) * stride] += eps * wx * wy;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        if band_solve(&mut a, w, &mut f.net) {
-            s.field = Some(Arc::new(f));
-            let e = s.max_dist(pts);
-            if e <= tol {
-                return Some(s);
+            if band_solve(&mut a, w, &mut f.net) {
+                s.field = Some(Arc::new(f));
+                e = s.max_dist(pts);
+                if e <= tol {
+                    return Some(s);
+                }
             }
-            // no convergence: there is a crease or noise in the patch
-            if n >= 6 && e > 0.8 * last {
-                return None;
-            }
-            last = e;
         }
+        // no convergence: there is a crease or noise in the patch
+        if n >= 6 && e > 0.8 * last {
+            return None;
+        }
+        last = e;
         n = if n < 4 { n + 1 } else { (n as f64 * 1.35) as usize };
     }
     None
