@@ -3,58 +3,39 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 .DEFAULT_GOAL := build
-.PHONY: build lint test docs package deploy
-PROJ_SLUG = stl2step
-SHELL = bash
-
-version=$(shell git describe --tags --abbrev=0)
+.PHONY: build develop lint test benchmark examples prepair-publish clean reformat
 
 build:
-	echo "__version__ = \"$(version)\"" > ./$(PROJ_SLUG)/_version.py
-	poetry version $(version)
-	poetry build
+	maturin build --release
+
+develop:
+	maturin develop --release
 
 lint:
-	poetry run black --check .
-	poetry run isort --check .
-	poetry run reuse lint
+	ruff check .
+	ruff format --check .
+	cargo clippy --release --workspace -- -D warnings
+	reuse lint
 
-test: clean
-	mkdir -p build
-	poetry run pytest tests/
+test: develop
+	cargo test --release
+	python -m pytest
 
-docs:
-	poetry run sphinx-apidoc -f -o ./docs/source/ ./$(PROJ_SLUG)
-	cd docs && poetry run make html
+benchmark: develop
+	python benchmarks/run.py
 
-package: clean docs
-	poetry build
+examples:
+	python examples/generate.py
 
+# make the picture visible on PyPI
 prepair-publish:
-	sed -i "s/example_step.png/https:\/\/raw.githubusercontent.com\/TheTesla\/stl2step\/refs\/tags\/$(version)\/example_step.png/g" README.md
-
-publish:
-	poetry publish
+	sed -i "s#(example_step.png)#(https://raw.githubusercontent.com/TheTesla/stl2step/refs/tags/$$(git describe --tags --abbrev=0)/example_step.png)#g" README.md
 
 clean:
-	echo "__version__ = \"0.0.0+devel\"" > ./$(PROJ_SLUG)/_version.py
-	poetry version 0.0.0+devel
-	rm -rf .pytest_cache \
-	rm -rf dist \
-	rm -rf build \
-	rm -rf __pycache__ \
-	rm -rf $(PROJ_SLUG)/__pycache__ \
-	rm -rf tests/__pycache__
-	rm -rf stl2step.dist
-	rm -rf stl2step.build
-	rm -f tests/resources/*.step
-	#rm -rf docs/build \
-	rm -rf *.egg-info \
-	rm -rf docs/source/modules \
-	rm -rf htmlcov \
-	rm -rf meta\
-	rm -rf output
+	cargo clean
+	rm -rf .pytest_cache .ruff_cache dist build *.egg-info benchmarks/results/step
+	rm -f stl2step/_core*.so
 
 reformat:
-	poetry run isort .
-	poetry run black .
+	ruff check --fix .
+	ruff format .

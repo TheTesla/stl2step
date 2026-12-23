@@ -8,3 +8,6 @@ repository.workspace = true
 
 [dependencies]
 rayon = "1"
+
+[lints]
+workspace = true

@@ -82,7 +82,7 @@ pub fn by_area(m: &Mesh) -> Vec<u32> {
 }
 
 /// Number of corners of the convex hull, straight within `eps`.
-fn hull_corners(p: &mut Vec<[f64; 2]>, eps: f64) -> usize {
+fn hull_corners(p: &mut [[f64; 2]], eps: f64) -> usize {
     // an odd angle keeps typical edges away from the sweep direction, where
     // rounding noise would spoil the order
     p.iter_mut().for_each(|p| *p = [0.8138 * p[0] + 0.5812 * p[1], 0.8138 * p[1] - 0.5812 * p[0]]);

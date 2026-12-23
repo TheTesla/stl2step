@@ -34,10 +34,11 @@ strip = true
 
 [tool.ruff]
 line-length = 100
-extend-exclude = ["experiments", "setup.py"]
+extend-exclude = ["experiments", "setup.py", "*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+per-file-ignores = { "tests/test_simple.py" = ["F401"] }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
