@@ -6,6 +6,7 @@ pub mod brep;
 pub mod curve;
 pub mod general;
 pub mod linalg;
+pub mod merge;
 pub mod mesh;
 pub mod pipeline;
 pub mod segment;

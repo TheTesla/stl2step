@@ -8,6 +8,7 @@ use crate::linalg::{solve, V3};
 use crate::mesh::{Mesh, NONE};
 use crate::segment::Params;
 use crate::surface::{Surface, *};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Curve between two vertices; closed curves start and end in the same one.
@@ -71,6 +72,27 @@ pub fn project(p: V3, on: &[&Surface], noise: f64) -> (V3, f64) {
     best
 }
 
+/// Does the curve stay close to the polyline it was fitted to?
+fn follows(c: &Curve, pts: &[V3], tol: f64) -> bool {
+    (0..=4 * pts.len()).all(|i| {
+        let q = c.at(i as f64 / (4 * pts.len()) as f64);
+        pts.windows(2).any(|w| {
+            let d = w[1] - w[0];
+            let s = ((q - w[0]).dot(d) / d.norm2().max(1e-300)).clamp(0.0, 1.0);
+            (w[0] + d * s - q).norm() <= tol
+        })
+    })
+}
+
+/// Replaces an overshooting spline by its polyline.
+fn tame(c: Curve, pts: &[V3]) -> Vec<Curve> {
+    let long = pts.windows(2).map(|w| (w[1] - w[0]).norm()).fold(0.0, f64::max);
+    if follows(&c, pts, 0.3 * long) {
+        return vec![c];
+    }
+    pts.windows(2).map(|w| Curve::Line { a: w[0], b: w[1] }).collect()
+}
+
 struct Chain {
     seq: Vec<u32>,
     sig: Vec<u32>,
@@ -89,28 +111,122 @@ struct Builder<'a> {
 }
 
 /// Derives the boundary representation from the segmented mesh.
+///
+/// Smoothed contours may run into each other where faces are narrow.  Such
+/// contours are derived again with less freedom.
 pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> Brep {
-    let mut b = Builder {
-        m,
-        region,
-        surf,
-        p,
-        edge_tol: (2.0 * p.tol).max(4.0 * p.noise),
-        around: HashMap::new(),
-        vertex_of: HashMap::new(),
-        out: Brep::default(),
-    };
-    let (half, chains) = b.chains();
-    let mut start: HashMap<(u32, u32), (usize, bool)> = HashMap::new();
-    let mut parts = Vec::with_capacity(chains.len());
-    for (c, ch) in chains.iter().enumerate() {
-        let seq = &ch.seq;
-        start.insert((seq[0], seq[1]), (c, true));
-        start.insert((seq[seq.len() - 1], seq[seq.len() - 2]), (c, false));
-        parts.push(b.edges_of(ch));
+    let mut care: Vec<u8> = Vec::new();
+    loop {
+        let mut b = Builder {
+            m,
+            region,
+            surf,
+            p,
+            edge_tol: (2.0 * p.tol).max(4.0 * p.noise),
+            around: HashMap::new(),
+            vertex_of: HashMap::new(),
+            out: Brep::default(),
+        };
+        let (half, chains) = b.chains();
+        care.resize(chains.len(), 0);
+        let mut start: HashMap<(u32, u32), (usize, bool)> = HashMap::new();
+        let mut parts = Vec::with_capacity(chains.len());
+        let mut chain_of = Vec::new();
+        for (c, ch) in chains.iter().enumerate() {
+            let seq = &ch.seq;
+            start.insert((seq[0], seq[1]), (c, true));
+            start.insert((seq[seq.len() - 1], seq[seq.len() - 2]), (c, false));
+            parts.push(b.edges_of(ch, care[c]));
+            chain_of.resize(b.out.edges.len(), c);
+        }
+        b.faces(&half, &start, &parts);
+        if !p.loose {
+            return b.out;
+        }
+        let mut again = false;
+        for e in b.out.crossings(surf) {
+            let c = &mut care[chain_of[e]];
+            if *c < 3 {
+                *c += 1;
+                again = true;
+            }
+        }
+        if !again {
+            return b.out;
+        }
     }
-    b.faces(&half, &start, &parts);
-    b.out
+}
+
+impl Brep {
+    /// Edges that intersect another edge of the same face or themselves.
+    pub fn crossings(&self, surf: &[Surface]) -> Vec<usize> {
+        let mut bad: Vec<usize> = self.faces.par_iter().flat_map_iter(|f| self.face_crossings(f, &surf[f.surface])).collect();
+        bad.sort_unstable();
+        bad.dedup();
+        bad
+    }
+
+    fn face_crossings(&self, f: &Face, s: &Surface) -> Vec<usize> {
+        // sampled contour: (edge, start, end)
+        let mut seg: Vec<(usize, V3, V3)> = Vec::new();
+        for &(e, fwd) in f.loops.iter().flatten() {
+            let c = &self.edges[e].curve;
+            let n = match c {
+                Curve::Line { .. } => 1,
+                Curve::Conic { u0, u1, .. } => ((u1 - u0) / 0.15).ceil() as usize,
+                Curve::Spline(q) => 6 * q.nodes.len(),
+            };
+            let at = |i: usize| c.at(if fwd { i } else { n - i } as f64 / n as f64);
+            seg.extend((0..n).map(|i| (e, at(i), at(i + 1))));
+        }
+        if seg.len() < 3 {
+            return Vec::new();
+        }
+        let cell = 1.5 * seg.iter().map(|s| (s.2 - s.1).norm()).sum::<f64>() / seg.len() as f64 + 1e-12;
+        let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        let mut out = Vec::new();
+        for (i, &(e, a, b)) in seg.iter().enumerate() {
+            let n = ((b - a).norm() / cell).ceil().max(1.0) as usize;
+            let mut keys: Vec<[i64; 3]> = Vec::new();
+            for k in 0..=n {
+                let q = a + (b - a) * (k as f64 / n as f64);
+                let c = q.0.map(|x| (x / cell).floor() as i64);
+                for d in 0..27 {
+                    keys.push([c[0] + d % 3 - 1, c[1] + d / 3 % 3 - 1, c[2] + d / 9 - 1]);
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            let mut near: Vec<usize> = keys.iter().filter_map(|k| grid.get(k)).flatten().copied().collect();
+            near.sort_unstable();
+            near.dedup();
+            for j in near {
+                let (g, c, d) = seg[j];
+                let tiny = 1e-6 * cell;
+                let joined = [a, b].iter().any(|&p| [c, d].iter().any(|&q| (p - q).norm() < tiny));
+                if joined {
+                    continue;
+                }
+                // compare in the tangent plane
+                let mid = (a + b) * 0.5;
+                let nrm = s.eval(mid).1;
+                let reach = (b - a).norm() + (d - c).norm();
+                if ((c + d) * 0.5 - mid).norm() > reach || (c - a).dot(nrm).abs() > 0.5 * reach {
+                    continue;
+                }
+                let side = |p: V3, q: V3, r: V3| (q - p).cross(r - p).dot(nrm);
+                if side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0 {
+                    out.extend([e, g]);
+                }
+            }
+            let n = ((b - a).norm() / cell).ceil().max(1.0) as usize;
+            for k in 0..=n {
+                let q = a + (b - a) * (k as f64 / n as f64);
+                grid.entry(q.0.map(|x| (x / cell).floor() as i64)).or_default().push(i);
+            }
+        }
+        out
+    }
 }
 
 impl Builder<'_> {
@@ -249,7 +365,8 @@ impl Builder<'_> {
             .find(|c| self.lies_on(c, on, pts.len()))
     }
 
-    /// Extra points on the exact intersection between the mesh vertices.
+    /// Extra points on the intersection between the mesh vertices.  Where the
+    /// surfaces do not meet exactly the best compromise is taken.
     fn refined(&self, pts: &[V3], on: &[&Surface]) -> Option<Vec<V3>> {
         let mut out = Vec::with_capacity(4 * pts.len());
         for w in pts.windows(2) {
@@ -258,10 +375,13 @@ impl Builder<'_> {
             for k in 1..4 {
                 let a = w[0] + (w[1] - w[0]) * (0.25 * k as f64);
                 let (q, rest) = project(a, on, self.p.noise);
-                if rest > self.p.tol || (q - a).norm() > 0.4 * l {
+                if rest <= self.p.tol && (q - a).norm() <= 0.4 * l {
+                    out.push(q);
+                } else if !self.p.loose {
                     return None;
+                } else if (q - a).norm() <= 0.7 * l && rest < on.iter().map(|s| s.dist(a)).fold(0.0, f64::max) {
+                    out.push(q);
                 }
-                out.push(q);
             }
         }
         out.push(pts[pts.len() - 1]);
@@ -279,6 +399,29 @@ impl Builder<'_> {
         }
         keep.push(last);
         Some(keep)
+    }
+
+    /// Relaxes a jagged contour between tangential surfaces: every point moves
+    /// towards the middle of its neighbours but stays on both surfaces.
+    fn relaxed(&self, pts: &[V3], on: &[&Surface], closed: bool, reach: f64) -> Vec<V3> {
+        let n = pts.len();
+        let m = n - 1;
+        let mut q = pts.to_vec();
+        for _ in 0..30 {
+            let old = q.clone();
+            for i in if closed { 0..m } else { 1..m } {
+                let (a, b) = (old[if i == 0 { m - 1 } else { i - 1 }], old[i + 1]);
+                let t = old[i] * 0.4 + (a + b) * 0.3;
+                let (t, rest) = project(t, on, self.p.noise);
+                if rest <= self.p.tol && (t - pts[i]).norm() <= reach {
+                    q[i] = t;
+                }
+            }
+            if closed {
+                q[m] = q[0];
+            }
+        }
+        q
     }
 
     /// Removes back steps of a jagged contour; the end points stay.
@@ -309,19 +452,27 @@ impl Builder<'_> {
     }
 
     /// Curves of one contour, the most special description first.
-    fn fit(&self, pts: &[V3], on: &[&Surface], closed: bool, reach: f64) -> Vec<Curve> {
+    fn fit(&self, pts: &[V3], on: &[&Surface], closed: bool, reach: f64, smooth: bool) -> Vec<Curve> {
         let n = pts.len();
         let step = 1.6 * self.p.max_angle;
         let tight = Fit { tol: self.edge_tol, back: 0.0, step };
         let curved = on.iter().any(|s| s.curved());
         // where the surfaces touch tangentially the contour may move sideways
         let glancing = on.len() == 2
+            && smooth
             && self.p.loose
             && pts.iter().filter(|&&p| on[0].eval(p).1.dot(on[1].eval(p).1).abs() > 0.97).count() * 2 > n;
         let mut fits = vec![tight];
         if glancing {
             fits.push(Fit { tol: reach, back: reach, step });
         }
+        let calm: Vec<V3>;
+        let pts = if glancing && n > 2 {
+            calm = self.relaxed(pts, on, closed, 1.7 * reach);
+            &calm[..]
+        } else {
+            pts
+        };
         let rough: Vec<V3>;
         let pts = if self.p.loose && n > 4 {
             rough = self.straightened(pts, closed);
@@ -355,7 +506,7 @@ impl Builder<'_> {
             let mut t = reach;
             while t > self.p.tol && pts.len() > 3 {
                 let c = curve::spline(pts, closed, t);
-                if self.lies_on(&c, on, n) {
+                if self.lies_on(&c, on, n) && follows(&c, pts, reach) {
                     return vec![c];
                 }
                 t *= 0.6;
@@ -390,13 +541,13 @@ impl Builder<'_> {
             }
         }
         if cuts.len() == 1 {
-            return vec![curve::spline(p, closed, 0.5 * self.p.tol)];
+            return tame(curve::spline(p, closed, 0.5 * self.p.tol), p);
         }
         cuts.push(p.len() - 1);
         cuts.windows(2)
-            .map(|w| match &p[w[0]..=w[1]] {
-                [a, b] => Curve::Line { a: *a, b: *b },
-                q => curve::spline(q, false, 0.5 * self.p.tol),
+            .flat_map(|w| match &p[w[0]..=w[1]] {
+                [a, b] => vec![Curve::Line { a: *a, b: *b }],
+                q => tame(curve::spline(q, false, 0.5 * self.p.tol), q),
             })
             .collect()
     }
@@ -406,7 +557,8 @@ impl Builder<'_> {
         self.out.edges.len() - 1
     }
 
-    fn edges_of(&mut self, ch: &Chain) -> Vec<usize> {
+    /// `care` reduces the freedom: 1 no smoothing, 2 polyline, 3 mesh vertices.
+    fn edges_of(&mut self, ch: &Chain, care: u8) -> Vec<usize> {
         let mut ids = ch.sig.clone();
         ids.dedup();
         let on: Vec<&Surface> = ids.iter().map(|&r| &self.surf[r as usize]).collect();
@@ -418,14 +570,26 @@ impl Builder<'_> {
             let c = Curve::Line { a: self.out.vertices[a], b: self.out.vertices[b] };
             return vec![self.edge(a, b, c)];
         }
-        let mut pts: Vec<V3> = ch.seq.iter().map(|&i| self.moved(i, &ids)).collect();
+        let mut pts: Vec<V3> = ch.seq.iter().map(|&i| if care < 3 { self.moved(i, &ids) } else { self.m.v[i as usize] }).collect();
         let ends = (!ch.ring).then(|| (self.vertex(ch.seq[0]), self.vertex(ch.seq[n - 1])));
         if let Some((a, b)) = ends {
             pts[0] = self.out.vertices[a];
             pts[n - 1] = self.out.vertices[b];
         }
         let reach = ch.seq.iter().map(|&i| self.reach(i)).sum::<f64>() / n as f64;
-        let curves = self.fit(&pts, &on, ch.seq[0] == ch.seq[n - 1], 0.6 * reach);
+        let mut curves = if care < 2 {
+            self.fit(&pts, &on, ch.seq[0] == ch.seq[n - 1], 0.6 * reach, care == 0)
+        } else {
+            pts.windows(2).filter(|w| w[0] != w[1]).map(|w| Curve::Line { a: w[0], b: w[1] }).collect()
+        };
+        if curves.is_empty() {
+            // projection collapsed a tiny contour: keep its mesh edges
+            let mut raw: Vec<V3> = ch.seq.iter().map(|&i| self.m.v[i as usize]).collect();
+            if ends.is_some() {
+                (raw[0], raw[n - 1]) = (pts[0], pts[n - 1]);
+            }
+            curves = raw.windows(2).map(|w| Curve::Line { a: w[0], b: w[1] }).collect();
+        }
         let (first, last) = ends.unwrap_or_else(|| {
             self.out.vertices.push(curves[0].at(0.0));
             (self.out.vertices.len() - 1, self.out.vertices.len() - 1)

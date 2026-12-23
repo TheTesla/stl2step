@@ -257,7 +257,7 @@ pub fn sweeps(m: &Mesh, free: &[bool], p: &Params) -> Vec<Patch> {
     let mut out: Vec<Patch> = Vec::new();
     let mut failures = 0;
     for seed in by_area(m) {
-        if !todo[seed as usize] || failures > 60 {
+        if !todo[seed as usize] || failures > 15 {
             continue;
         }
         let near = |limit: usize| m.flood(seed, limit, |i, j| todo[j] && m.normal[i].dot(m.normal[j]) >= c_max);
@@ -297,7 +297,14 @@ pub fn sweeps(m: &Mesh, free: &[bool], p: &Params) -> Vec<Patch> {
 
 /// Bicubic height field over the plane across `normal`.  `extra` points
 /// around the patch stabilise the border but need not be met exactly.
-fn height_field(pts: &[V3], extra: &[V3], normal: V3, tol: f64, max_cells: usize) -> Option<Surface> {
+pub fn height_field(
+    pts: &[V3],
+    extra: &[V3],
+    normal: V3,
+    tol: f64,
+    first: usize,
+    max_cells: usize,
+) -> Option<Surface> {
     let c = pts.iter().fold(V3::ZERO, |a, &b| a + b) / pts.len() as f64;
     let mut s = Surface::new(Freeform, c, normal);
     // turn the frame along the principal direction: smaller parameter box
@@ -319,7 +326,7 @@ fn height_field(pts: &[V3], extra: &[V3], normal: V3, tol: f64, max_cells: usize
     let pad = 0.02 * (hi[0] - lo[0]).max(hi[1] - lo[1]) + 5.0 * tol;
     let origin = [lo[0] - pad, lo[1] - pad];
     let ext = [hi[0] - lo[0] + 2.0 * pad, hi[1] - lo[1] + 2.0 * pad];
-    let mut n = 1;
+    let mut n = first;
     let mut last = f64::INFINITY;
     while n <= max_cells {
         let h = ext[0].max(ext[1]) / n as f64;
@@ -380,13 +387,13 @@ fn height_field(pts: &[V3], extra: &[V3], normal: V3, tol: f64, max_cells: usize
     None
 }
 
-fn mean_normal(m: &Mesh, tris: &[u32]) -> V3 {
+pub fn mean_normal(m: &Mesh, tris: &[u32]) -> V3 {
     tris.iter().fold(V3::ZERO, |a, &i| a + m.normal[i as usize] * m.area[i as usize]).unit()
 }
 
 /// Covers a patch with height fields, halving it as long as the fit fails.
 fn cover(m: &Mesh, tris: Vec<u32>, p: &Params, out: &mut Vec<Patch>) {
-    if tris.len() < 8 {
+    if tris.len() < 3 {
         return;
     }
     let n = mean_normal(m, &tris);
@@ -411,7 +418,7 @@ fn cover(m: &Mesh, tris: Vec<u32>, p: &Params, out: &mut Vec<Patch>) {
             extra.dedup();
         }
         let extra: Vec<V3> = extra.iter().map(|&i: &u32| m.v[i as usize]).collect();
-        if let Some(mut s) = height_field(&pts, &extra, n, p.tol, 20) {
+        if let Some(mut s) = height_field(&pts, &extra, n, p.tol, 1, 20) {
             s.sign = 1.0;
             out.push((s, tris));
             return;
@@ -464,7 +471,7 @@ pub fn freeform(m: &Mesh, fac: &Facets, free: &[bool], p: &Params) -> Vec<Patch>
             axis = a;
         }
         tris.iter().for_each(|&i| todo[i as usize] = false);
-        if tris.len() >= 8 {
+        if tris.len() >= 3 {
             start.push(tris);
         }
     }
@@ -477,13 +484,19 @@ pub fn freeform(m: &Mesh, fac: &Facets, free: &[bool], p: &Params) -> Vec<Patch>
         })
         .collect();
     // a patch must be shorter to describe than its facets
-    parts.into_iter().flatten().filter(|(s, t)| cost(s) < 6 * fac.count(t)).collect()
+    parts.into_iter().flatten().filter(|(s, t)| cost(s) < FACET * fac.count(t)).collect()
 }
+
+/// Stored numbers for one face without its surface: about four half edges with
+/// their curves, vertices and topology.
+const FACE: usize = 18;
+/// Description length of a facet that stays a plane of its own.
+pub const FACET: usize = FACE + 6;
 
 /// Description length (stored numbers) of a surface with its share of
 /// contours; the basis for choosing between competing descriptions.
 pub fn cost(s: &Surface) -> usize {
-    match s.kind {
+    FACE + match s.kind {
         Freeform => 10 + s.field.as_ref().map_or(0, |f| f.net.len()),
         Extrusion | Revolution | Helical => 10 + 4 * s.profile.as_ref().map_or(0, |p| p.nodes.len()),
         k => [6, 8, 9, 7, 10, 11, 13][k as usize],

@@ -1,0 +1,21 @@
+{
+  "description": "Smallest representative of every distinct family of the SpiroBrixx parts. The files are not part of this repository; members of one family differ only in length, in the number of repeated holes or in small parameter changes.",
+  "parts": {
+    "block": {"glob": "6x6x100.stl", "features": "planes only"},
+    "spirogear": {"glob": "spirogear_07_3.0_*m_3.0__*", "features": "involute gear, extrusion"},
+    "spec_clamp": {"glob": "spec_clamp_screwbarI_4_01_01_01__*rc_2__*", "features": "small clamp"},
+    "clamp": {"glob": "clamp_screwbarI_4_4.0_0.6_1.0__*", "features": "thread segments, coarse 1 mm grid"},
+    "nut_knurl": {"glob": "nut_knurl_1_l006mm_rt1i7840mm__*", "features": "knurl and inner thread"},
+    "nut_closed": {"glob": "nut_knurl_1_closed__*l_12__*", "features": "closed knurled nut"},
+    "nut_special": {"glob": "nut_knurl_special_wsc_1__*", "features": "knurl and special thread"},
+    "screwgear": {"glob": "thin_screwgear_4_07_5.0_*", "features": "gear with helical thread"},
+    "screw_flat": {"glob": "screw_flat_1_l065mm_*", "features": "flat screw, one start"},
+    "screw_flat_4": {"glob": "screw_flat_4_l060mm_pt4od0900_rt4o7535mm__*", "features": "flat screw, four starts"},
+    "screw_headless": {"glob": "screw_headless_4__*l_35__rtofase_1__ns4_4__as4_0.2__rs4_2.8__*", "features": "four start thread, screw drive"},
+    "screw_knurl": {"glob": "screw_knurl_1_l016mm_*rh1_17.5__*", "features": "knurled head and thread"},
+    "screw_special": {"glob": "screw_special_wsc_1__*", "features": "special thread"},
+    "valve_screw": {"glob": "valve_screw_knurl_1__*", "features": "valve seat, knurl, thread"},
+    "screwbar": {"glob": "screwbarI_4_01_01_01__*", "features": "building block with threaded holes"},
+    "thin_screwbar": {"glob": "thin_screwbarA_4_02_03__*", "features": "thin bar with many threaded holes"}
+  }
+}

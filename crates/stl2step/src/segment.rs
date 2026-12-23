@@ -21,6 +21,7 @@ const MAX_FIT: usize = 1500;
 const BATCH: usize = 64;
 
 /// Settings shared by all stages.
+#[derive(Clone, Copy)]
 pub struct Params {
     /// Rounding noise of the coordinates.
     pub noise: f64,
@@ -143,7 +144,41 @@ fn certain_plane(m: &Mesh, id: &[u32], tris: &[u32], p: &Params) -> bool {
     if smooth > 0 && bend / smooth as f64 * total / 8.0 < 20.0 * p.noise {
         return false;
     }
-    (smooth == 0 || total * smooth as f64 >= 4.0 * around) && hull_corners(&mut q, 2.0 * p.noise) >= 5
+    (smooth == 0 || total * smooth as f64 >= 4.0 * around)
+        && hull_corners(&mut q, 2.0 * p.noise) >= 5
+        && (smooth == 0 || !is_strip(&f, m, tris, 4.0 * p.noise))
+}
+
+/// Do nearly all vertices lie on two opposite parallel border lines?  Then the
+/// patch is one facet of a cylinder like surface, however long it may be.
+fn is_strip(f: &Surface, m: &Mesh, tris: &[u32], eps: f64) -> bool {
+    let q: Vec<V3> = m.points(tris).into_iter().map(|p| f.local(p)).collect();
+    let mut c = crate::linalg::Sym3::default();
+    let mid = q.iter().fold(V3::ZERO, |a, &b| a + b) / q.len() as f64;
+    q.iter().for_each(|&p| c.add(p - mid, 1.0));
+    let long = c.eigen().1[2];
+    // directions of the border edges, the main axis is only approximate
+    let mut dirs = vec![long];
+    for &i in tris {
+        for k in 0..3 {
+            let j = m.adj[i as usize][k];
+            if (j == NONE || !tris.contains(&j)) && dirs.len() < 12 {
+                let t = m.tri(i as usize);
+                let d = f.local(t[(k + 1) % 3]) - f.local(t[k]);
+                if d.norm() > 20.0 * eps && dirs.iter().all(|e| e.cross(d.unit()).norm() > 1e-3) {
+                    dirs.push(d.unit());
+                }
+            }
+        }
+    }
+    dirs.into_iter().any(|d| {
+        let across: Vec<f64> = q.iter().map(|p| p[0] * d[1] - p[1] * d[0]).collect();
+        let lo = across.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = across.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let on = |x: f64| across.iter().filter(|&&a| (a - x).abs() <= eps).count();
+        let (a, b) = (on(lo), on(hi));
+        hi - lo > 4.0 * eps && a >= 2 && b >= 2 && 4 * (a + b) >= 3 * across.len()
+    })
 }
 
 /// Does triangle `i` belong to the surface?  All vertices must be within
@@ -198,7 +233,7 @@ fn thin(p: Vec<V3>) -> Vec<V3> {
 }
 
 /// Fits `kind` to a patch; None unless all vertices are within `tol`.
-fn fit_patch(kind: Kind, m: &Mesh, tris: &[u32], p: &Params) -> Option<Surface> {
+pub fn fit_patch(kind: Kind, m: &Mesh, tris: &[u32], p: &Params) -> Option<Surface> {
     let all = m.points(tris);
     if all.len() < 4 {
         return None;
@@ -295,7 +330,7 @@ fn distinct(mut x: Vec<f64>, gap: f64, period: Option<f64>) -> (usize, f64) {
 /// A few points always fit *some* general surface (any three coaxial rings lie
 /// on a torus), so the number of distinct positions in each parameter
 /// direction must exceed the degrees of freedom.
-fn has_evidence(s: &Surface, m: &Mesh, tris: &[u32], tol: f64) -> bool {
+pub fn has_evidence(s: &Surface, m: &Mesh, tris: &[u32], tol: f64) -> bool {
     if s.kind == Plane {
         return true;
     }
@@ -333,7 +368,7 @@ fn has_evidence(s: &Surface, m: &Mesh, tris: &[u32], tol: f64) -> bool {
     }
     let (cu, ratio) = distinct(u, (3.0 * tol / r).max(1e-3), Some(2.0 * PI));
     match s.kind {
-        EllipticCylinder => cu >= 8,
+        EllipticCylinder => cu >= 11,
         Torus => {
             let w = q.iter().zip(&rho).map(|(q, e)| q[2].atan2(e - s.s[0])).collect();
             let (cv, rv) = distinct(w, (3.0 * tol / s.s[1]).max(1e-3), Some(2.0 * PI));
@@ -341,6 +376,34 @@ fn has_evidence(s: &Surface, m: &Mesh, tris: &[u32], tol: f64) -> bool {
         }
         _ => cu >= 5 || (cu == 4 && ratio < 1.05),
     }
+}
+
+/// Does the patch end at creases and other surfaces?
+///
+/// With a generous tolerance some ellipsoid or torus approximates a part of
+/// any smooth area.  Such accidental patches end where the deviation gets too
+/// large, in the middle of the smooth area.
+fn natural_border(m: &Mesh, tris: &[u32], free: &[bool], max_angle: f64) -> bool {
+    let c_max = (0.7 * max_angle).cos();
+    with_marks(m.t.len(), |mark| {
+        tris.iter().for_each(|&i| mark.set(i));
+        let (mut all, mut open) = (0.0, 0.0);
+        for &i in tris {
+            for k in 0..3 {
+                let j = m.adj[i as usize][k];
+                if j != NONE && mark.get(j) {
+                    continue;
+                }
+                let t = m.tri(i as usize);
+                let l = (t[(k + 1) % 3] - t[k]).norm();
+                all += l;
+                if j != NONE && free[j as usize] && m.normal[i as usize].dot(m.normal[j as usize]) > c_max {
+                    open += l;
+                }
+            }
+        }
+        open <= 0.35 * all
+    })
 }
 
 /// Breadth first patch of whole vertex rings around triangle `s`.
@@ -418,7 +481,8 @@ fn best_candidate(s: u32, double: bool, m: &Mesh, fac: &Facets, free: &[bool], p
         let Some(fit) = fit_patch(kind, m, patch, p) else { return false };
         let g = grow(fit, m, s, free, p);
         let slot = &mut found[kind as usize];
-        let better = g.1.len() > slot.as_ref().map_or(0, |x| x.1.len()) && has_evidence(&g.0, m, &g.1, p.tol);
+        let better = g.1.len() > slot.as_ref().map_or(0, |x| x.1.len()) && has_evidence(&g.0, m, &g.1, p.tol)
+            && (!p.loose || natural_border(m, &g.1, free, p.max_angle));
         if better {
             *slot = Some(g);
         }
@@ -505,7 +569,7 @@ pub fn smooth_components(m: &Mesh, ok: &[bool], max_angle: f64) -> Vec<Vec<u32>>
 pub fn segment(m: &Mesh, fac: &Facets, p: &Params) -> (Vec<Patch>, usize) {
     let mut out: Vec<Patch> = Vec::new();
     let mut free = vec![true; m.t.len()];
-    let take = |out: &mut Vec<Patch>, free: &mut Vec<bool>, g: Patch| {
+    let take = |out: &mut Vec<Patch>, free: &mut [bool], g: Patch| {
         g.1.iter().for_each(|&i| free[i as usize] = false);
         out.push(g);
     };
@@ -541,7 +605,16 @@ pub fn segment(m: &Mesh, fac: &Facets, p: &Params) -> (Vec<Patch>, usize) {
         }
     }
 
-    // stage 3: competition of local seeds
+    compete(m, fac, &mut free, p, &mut out);
+    (out, planes)
+}
+
+/// Stage 3: competition of local seeds in the free area.
+pub fn compete(m: &Mesh, fac: &Facets, free: &mut [bool], p: &Params, out: &mut Vec<Patch>) {
+    let take = |out: &mut Vec<Patch>, free: &mut [bool], g: Patch| {
+        g.1.iter().for_each(|&i| free[i as usize] = false);
+        out.push(g);
+    };
     let skip = match (m.t.len() < 5000, p.loose) {
         (true, _) => 0,
         (_, false) => 4,
@@ -568,21 +641,20 @@ pub fn segment(m: &Mesh, fac: &Facets, p: &Params) -> (Vec<Patch>, usize) {
                 }
             }
             let got: Vec<Option<Patch>> =
-                batch.par_iter().map(|&s| best_candidate(s, double, m, fac, &free, p)).collect();
+                batch.par_iter().map(|&s| best_candidate(s, double, m, fac, free, p)).collect();
             for (s, g) in batch.into_iter().zip(got) {
                 let Some(g) = g else { continue };
                 if g.1.iter().all(|&i| free[i as usize]) {
-                    take(&mut out, &mut free, g);
+                    take(out, free, g);
                 } else if free[s as usize] {
                     // overlaps with a neighbour accepted in the same batch
-                    if let Some(g) = best_candidate(s, double, m, fac, &free, p) {
-                        take(&mut out, &mut free, g);
+                    if let Some(g) = best_candidate(s, double, m, fac, free, p) {
+                        take(out, free, g);
                     }
                 }
             }
         }
     }
-    (out, planes)
 }
 
 /// Turns everything still free into planes.  In loose mode neighbouring facets
