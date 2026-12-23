@@ -17,7 +17,7 @@ are searched at the rounding noise of the file before any tolerance applies,
 and a surface replaces others only if this shortens the description. The same
 recognised axes seed a search for user-defined implicit geometries, given as
 signed or boolean functions, so that a mesh can also be turned into an implicit
-model. RESULT_ABSTRACT
+model.
 
 ## 1 Introduction
 
@@ -124,7 +124,11 @@ If smooth areas remain, the tolerance is set by the user or derived from the
 chord height of the facets. Neighbouring facets are merged as long as the total
 number of parameters decreases, in the sense of the minimum description length
 [23]. Freeform patches are height fields with the stiffest surface within the
-tolerance. Truncated creases are closed if both surfaces meet nearby.
+tolerance. Truncated creases are closed if both surfaces meet nearby. An
+extrusion that is really a wall with rounded edges is split into planes and
+cylinders. This lengthens the description, but it is what a designer expects,
+and we give it priority. All steps and thresholds are listed in
+[docs/en/algorithm.md](../en/algorithm.md).
 
 ### 3.4 Contours
 
@@ -144,7 +148,19 @@ reference part this led to a volume error of 6 %. We describe such faces by
 their meridian line, repeated along the axis, and the angle. No seam is
 crossed.
 
-### 3.6 Implicit geometries
+### 3.6 Patterns
+
+Recognised surfaces are searched for regular structures. A thread is reported
+with lead, number of starts, hand and diameters, and with the two sketches that
+generate it: the cross section, and the line in a plane through the axis. For a
+cross section in polar coordinates (r, φ) turning with w radians per unit of
+height, the axial line is (r, (φ₀ − φ)/w). Knurls and gears of iso-surface
+meshes fall into patches that are never equal. There we test the mesh itself:
+points spread over the surface are rotated by 360°/n, and the largest n that
+maps the structured points onto the mesh is reported. Equal surfaces at equal
+angles or distances form arrays.
+
+### 3.7 Implicit geometries
 
 The user gives functions f(x, y, z, parameters), signed or boolean. For signed
 functions the residual is f/|∇f|; for boolean ones the surface is located by
@@ -156,7 +172,8 @@ boolean expression, written as source code.
 
 ## 4 Results
 
-RESULT_BODY
+*To be completed: the benchmark of the reference parts is still running. Until
+then, `python benchmarks/run.py` reproduces the measurements.*
 
 ## 5 Limits
 
@@ -170,7 +187,7 @@ RESULT_BODY
 
 ## 6 Conclusion
 
-RESULT_CONCLUSION
+*To be written with the results.*
 
 ## References
 
@@ -182,7 +199,7 @@ only the bibliographic data and of [6] only the abstract were accessible to us.
 3. W. E. Lorensen, H. E. Cline. Marching cubes: A high resolution 3D surface construction algorithm. *Proc. SIGGRAPH*, 163–169, 1987. doi:10.1145/37401.37422
 4. T. Ju, F. Losasso, S. Schaefer, J. Warren. Dual contouring of Hermite data. *Proc. SIGGRAPH*, 339–346, 2002. doi:10.1145/566570.566586
 5. R. Bénière, G. Subsol, G. Gesquière, F. Le Breton, W. Puech. A comprehensive process of reverse engineering from 3D meshes to CAD models. *Computer-Aided Design* 45(11), 1382–1393, 2013. doi:10.1016/j.cad.2013.06.004
-6. Shen, Zhao, Yan, Wang. Mesh2Brep: B-Rep reconstruction via robust primitive fitting and intersection-aware constraints. *IEEE Trans. Visualization and Computer Graphics* 31(10), 6661–6676, 2025. doi:10.1109/TVCG.2025.3525844
+6. Z. Shen, M. Zhao, D.-M. Yan, W. Wang. Mesh2Brep: B-Rep reconstruction via robust primitive fitting and intersection-aware constraints. *IEEE Trans. Visualization and Computer Graphics* 31(10), 6661–6676, 2025. doi:10.1109/TVCG.2025.3525844
 7. M. A. Fischler, R. C. Bolles. Random sample consensus. *Communications of the ACM* 24(6), 381–395, 1981. doi:10.1145/358669.358692
 8. R. Schnabel, R. Wahl, R. Klein. Efficient RANSAC for point-cloud shape detection. *Computer Graphics Forum* 26(2), 214–226, 2007. doi:10.1111/j.1467-8659.2007.01016.x
 9. M. Attene, B. Falcidieno, M. Spagnuolo. Hierarchical mesh segmentation based on fitting primitives. *The Visual Computer* 22(3), 181–193, 2006. doi:10.1007/s00371-006-0375-x
