@@ -29,7 +29,7 @@ examples:
 
 # make the picture visible on PyPI
 prepair-publish:
-	sed -i "s#(example_step.png)#(https://raw.githubusercontent.com/TheTesla/stl2step/refs/tags/$$(git describe --tags --abbrev=0)/example_step.png)#g" README.md
+	sed -i "s#(docs/images/spirobrixx_cube.png)#(https://raw.githubusercontent.com/TheTesla/stl2step/refs/tags/$$(git describe --tags --abbrev=0)/docs/images/spirobrixx_cube.png)#g" README.md
 
 clean:
 	cargo clean

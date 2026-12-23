@@ -13,14 +13,22 @@ Die meisten Konverter schreiben jedes STL-Dreieck als eigene STEP-Fläche.
 schreibt diese: Aus einem Flansch mit 9172 Dreiecken werden 20 Flächen (Ebenen,
 Zylinder, Kegel, ein Torus) mit exakten Radien.
 
-![Beispielausgabe in FreeCAD](example_step.png)
+![STL-Netz mit 28425 Dreiecken neben den daraus erkannten STEP-Flächen](docs/images/spirobrixx_cube.png)
+
+*Ein schwieriger Fall, `tests/resources/spirobrixx_cube.stl`: Aus 28425 Dreiecken
+werden 1568 Flächen. Wände, verrundete Kanten und Ecken werden erkannt; die
+verdrehten Öffnungen zerfallen noch in 905 Freiformflächen und 526 einzelne
+Dreiecke, und die Prüfung besteht dieses Teil noch nicht.*
 
 * **Flächen** vom Speziellen zum Allgemeinen: Ebene, Zylinder, Kegel, Kugel,
   Torus, elliptischer Zylinder, Ellipsoid, Extrusion, Rotationsfläche,
   Schraubfläche (Gewinde), Freiform (B-Spline)
 * **Konturen** in derselben Reihenfolge: Strecke, Kreis, Ellipse,
   zusammengesetzte Konturen, Spline
-* **Konstruktionsgeometrie**: Achsen und Mittelpunkte
+* **Muster**: Gewinde mit Steigung, Gangzahl und Drehsinn, Zähnezahlen, Kreis-
+  und Reihenmuster
+* **Konstruktionsgeometrie**: Achsen, Mittelpunkte, radiale und axiale Skizzen
+  der Gewinde, Teilkreise
 * **Toleranz**, die kleine Abweichungen zugunsten weniger, aussagekräftiger
   Flächen zulässt
 * **Prüfung** gegen das STL mit OpenCASCADE: Volumen, Oberfläche, Abstände
@@ -56,7 +64,8 @@ print(ergebnis.report.surfaces)         # {'plane': 3, 'cylinder': 9, ...}
 ## Dokumentation
 
 * [Benutzung](docs/de/benutzung.md) – Optionen, Toleranz, Prüfung, Grenzen
-* [Funktionsweise](docs/de/algorithmus.md)
+* [Funktionsweise](docs/de/algorithmus.md) – jeder Schritt mit Formeln und
+  Schwellen
 * [Implizite Geometrien](docs/de/implizit.md)
 * [Entwicklung](docs/de/entwicklung.md) – Aufbau, Tests, Benchmark
 * [Paper (englisch)](docs/paper/paper.md) – Methode, Messungen, Stand der
@@ -69,7 +78,7 @@ erkannt. Bei Iso-Flächen-Netzen mit verrundeten, verschliffenen Formen ist das
 Ergebnis unterschiedlich gut: Gewinde und Ebenen werden exakt gefunden,
 Übergänge werden zu Freiformflächen, und bei einigen Teilen meldet OpenCASCADE
 noch einzelne ungültige Flächen. Siehe
-[Messungen](docs/paper/paper.md#results); im Zweifel `--verify` benutzen.
+[Messungen](docs/paper/paper.md#4-results); im Zweifel `--verify` benutzen.
 
 ## Autor und Lizenz
 

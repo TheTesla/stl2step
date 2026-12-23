@@ -10,7 +10,7 @@ stl2step [Optionen] teil.stl [weitere.stl ...]
 | `-t MM` | größte zugelassene Abweichung |
 | `-a GRAD` | größter Winkel zwischen Facetten einer glatten Fläche (31) |
 | `--only ARTEN` | Flächenarten, durch Komma getrennt, z. B. `plane,cylinder` |
-| `--no-construction` | keine Achsen und Mittelpunkte |
+| `--no-construction` | keine Achsen, Mittelpunkte und Skizzen |
 | `--verify` | STEP-Datei zurücklesen und mit dem Netz vergleichen |
 | `--max-volume-error %`, `--max-area-error %`, `--max-distance MM` | Grenzen für `--verify` |
 | `-q` | nur Fehler ausgeben |
@@ -61,7 +61,31 @@ ergebnis.step       # Text der STEP-Datei
 ergebnis.report     # Anzahlen, Abweichung, Zeit je Stufe
 ergebnis.surfaces   # Art, Bezeichnung, Ursprung, Achse, Parameter
 ergebnis.region     # Flächenindex je Dreieck von ergebnis.mesh
+ergebnis.patterns   # Gewinde, Zahnprofile, Kreis- und Reihenmuster
 ```
+
+## Muster
+
+Kommandozeile und `ergebnis.patterns` nennen regelmäßige Strukturen:
+
+```text
+pattern: external right-hand thread, lead 6, 1 start, pitch 6, diameter 18.277/11.832
+pattern: 6x around an axis, diameter 60: cylinder R3.3, cone 90deg
+```
+
+| Feld | Bedeutung |
+|---|---|
+| `kind` | `thread` (Gewinde), `cyclic profile` (Zahnprofil), `circular` (Kreis), `linear` (Reihe) |
+| `count` | Gänge, Zähne oder Elemente |
+| `origin`, `axis` | Achse oder erstes Element und Richtung |
+| `values` | z. B. `lead` (Steigungshöhe, negativ: linksgängig), `pitch` (Teilung), `major_diameter`, `minor_diameter`, `pitch_diameter`, `distance` |
+| `surfaces` | Indizes in `ergebnis.surfaces`; leer, wenn sich das Netz wiederholt, seine Flächen aber nicht |
+
+Die STEP-Datei enthält zu jedem erkannten Gewinde die radiale und die axiale
+Skizze als benannte Kurven, dazu Teilkreise und Reihen. Ein CAD-System kann die
+axiale Skizze entlang einer Wendel mit der gemeldeten Steigungshöhe führen.
+Wurde das Gewinde nicht als Fläche erkannt, kann die Steigungshöhe dennoch als
+"screw symmetry" gemeldet werden; eine Skizze gibt es dann nicht.
 
 ## Grenzen
 

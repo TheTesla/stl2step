@@ -12,13 +12,21 @@ Most converters write every STL triangle as a STEP face. `stl2step` finds out
 which surfaces the triangles came from and writes those: a flange with 9172
 triangles becomes 20 faces (planes, cylinders, cones, a torus) with exact radii.
 
-![example output in FreeCAD](example_step.png)
+![STL mesh with 28425 triangles beside the STEP faces found in it](docs/images/spirobrixx_cube.png)
+
+*A hard case, `tests/resources/spirobrixx_cube.stl`: 28425 triangles become 1568
+faces. Walls, rounded edges and corners are recognised; the twisted holes still
+fall into 905 freeform patches and 526 single triangles, and this part does not
+pass the verification yet.*
 
 * **Surfaces**, the most special first: plane, cylinder, cone, sphere, torus,
   elliptic cylinder, ellipsoid, extrusion, revolution, helical surface
   (threads), freeform (B-spline)
 * **Contours** in the same order: line, circle, ellipse, composites, spline
-* **Construction geometry**: axes and centre points
+* **Patterns**: threads with lead, starts and hand, tooth counts, circular and
+  linear arrays
+* **Construction geometry**: axes, centre points, radial and axial sketches of
+  threads, pitch circles
 * **Tolerance** that trades small deviations for fewer, more meaningful faces
 * **Verification** against the STL with OpenCASCADE: volume, area, distances
 * **Implicit geometry**: finds your own parametric functions (xyzcad or
@@ -52,7 +60,7 @@ print(result.report.surfaces)           # {'plane': 3, 'cylinder': 9, ...}
 ## Documentation
 
 * [Usage](docs/en/usage.md) – options, tolerance, verification, limits
-* [How it works](docs/en/algorithm.md)
+* [How it works](docs/en/algorithm.md) – every step with formulas and thresholds
 * [Implicit geometries](docs/en/implicit.md)
 * [Development](docs/en/development.md) – structure, tests, benchmark
 * [Paper](docs/paper/paper.md) – method, measurements, state of the art
@@ -63,7 +71,7 @@ Meshes exported from CAD systems are recognised completely in all
 [examples](examples/stl). Iso-surface meshes with rounded, blended shapes work
 to a varying degree: threads and planes are found exactly, blends become
 freeform patches, and OpenCASCADE still reports single invalid faces for some
-parts. See [the measurements](docs/paper/paper.md#results) and use `--verify`.
+parts. See [the measurements](docs/paper/paper.md#4-results) and use `--verify`.
 
 ## Author and license
 

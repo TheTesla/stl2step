@@ -10,7 +10,7 @@ stl2step [options] part.stl [more.stl ...]
 | `-t MM` | largest accepted deviation |
 | `-a DEG` | largest angle between facets of one smooth surface (31) |
 | `--only KINDS` | comma separated surface kinds, e.g. `plane,cylinder` |
-| `--no-construction` | no axes and centre points |
+| `--no-construction` | no axes, centre points and sketches |
 | `--verify` | read the STEP file back and compare it with the mesh |
 | `--max-volume-error %`, `--max-area-error %`, `--max-distance MM` | limits for `--verify` |
 | `-q` | errors only |
@@ -59,7 +59,31 @@ result.step       # text of the STEP file
 result.report     # counts, deviation, time per stage
 result.surfaces   # kind, label, origin, axis, parameters
 result.region     # surface index per triangle of result.mesh
+result.patterns   # threads, toothed profiles, circular and linear arrays
 ```
+
+## Patterns
+
+The command line and `result.patterns` report regular structures:
+
+```text
+pattern: external right-hand thread, lead 6, 1 start, pitch 6, diameter 18.277/11.832
+pattern: 6x around an axis, diameter 60: cylinder R3.3, cone 90deg
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | `thread`, `cyclic profile`, `circular`, `linear` |
+| `count` | starts, teeth or elements |
+| `origin`, `axis` | axis, or first element and direction |
+| `values` | e.g. `lead` (negative: left-handed), `pitch`, `major_diameter`, `minor_diameter`, `pitch_diameter`, `distance` |
+| `surfaces` | indices into `result.surfaces`; empty if the mesh repeats but its surfaces do not |
+
+The STEP file contains the radial and the axial sketch of each recognised thread
+as named curves, also pitch circles and rows. A CAD system can sweep the axial
+sketch along a helix with the reported lead. A lead is also reported as "screw
+symmetry" if the thread itself was not recognised as a surface; there is no
+sketch then.
 
 ## Limits
 
