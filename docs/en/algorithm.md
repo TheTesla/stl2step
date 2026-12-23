@@ -241,9 +241,15 @@ There it may move sideways by up to 0.6 edge lengths to become a simpler curve.
 **Repair.** Contours of one face must not cross, and must not leave their
 surface by more than 8 t. Those that do are built again with less freedom:
 without smoothing, then as polyline on the intersection, then as mesh edges.
-What still fails (crossings, or 25 t off) turns the adjacent triangles into
-planes and repeats the construction, at most three times. Pairs of edges that
-run to a point and straight back within 2 t are joined.
+At the end edges shorter than 3 t are contracted to a point, up to 6 t where
+the contour folds back, because CAD kernels see a crossing there. Pairs of edges
+that run to a point and straight back within 3 t are joined.
+
+What still fails is a crossing, a needle thinner than the tolerance zones of its
+edges, or a distance of 25 t (5 t for special surfaces of up to 60 triangles). The
+triangles next to it go to a neighbour they fit within 4 t, otherwise they become
+planes, and the construction is repeated, at most five times. From the second
+time on, failing surfaces of up to 60 triangles are given up entirely.
 
 ## 6 Patterns
 

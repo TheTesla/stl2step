@@ -189,15 +189,22 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
         }
         if !again {
             let mut out = b.out;
-            out.drop_slivers(2.0 * p.tol);
+            out.contract(3.0 * p.tol);
+            out.drop_slivers(3.0 * p.tol);
+            let mut size = vec![0; surf.len()];
+            region.iter().for_each(|&r| size[r as usize] += 1);
+            let mesh_vertex: HashMap<usize, u32> = b.vertex_of.iter().map(|(&m, &v)| (v, m)).collect();
             let mut bad: Vec<u32> = out
                 .faces
                 .par_iter()
                 .filter(|f| surf[f.surface].curved())
                 .flat_map_iter(|f| {
                     let mut e = out.face_crossings(f, &surf[f.surface]);
-                    e.extend(out.stray_edges(f, &surf[f.surface], 25.0 * p.tol));
-                    let near: HashSet<u32> = e.iter().flat_map(|&e| chains[chain_of[e]].seq.iter().copied()).collect();
+                    // small cones and the like are hardly more than a guess
+                    let small = surf[f.surface].kind != Freeform && size[f.surface] <= 60;
+                    e.extend(out.stray_edges(f, &surf[f.surface], if small { 5.0 } else { 25.0 } * p.tol));
+                    let mut near: HashSet<u32> = e.iter().flat_map(|&e| chains[chain_of[e]].seq.iter().copied()).collect();
+                    near.extend(out.spikes(f, &surf[f.surface], p.tol).into_iter().filter_map(|v| mesh_vertex.get(&v)));
                     let r = f.surface as u32;
                     near.into_iter().flat_map(move |v| {
                         m.vt[m.vs[v as usize] as usize..m.vs[v as usize + 1] as usize]
@@ -221,6 +228,126 @@ impl Brep {
         f.loops.iter().flatten().map(|x| x.0).filter(|&e| far(e)).collect()
     }
 
+    /// Removes edges shorter than `limit` by joining their ends.  Next to a
+    /// sharp corner they let the neighbouring edges cross within the tolerance.
+    fn contract(&mut self, limit: f64) {
+        let mut at: Vec<Vec<usize>> = vec![Vec::new(); self.vertices.len()];
+        for (i, e) in self.edges.iter().enumerate() {
+            e.ends.iter().for_each(|&v| at[v].push(i));
+        }
+        let mut of: Vec<Vec<(usize, usize)>> = vec![Vec::new(); self.edges.len()];
+        for (f, face) in self.faces.iter().enumerate() {
+            for (l, lp) in face.loops.iter().enumerate() {
+                lp.iter().for_each(|x| of[x.0].push((f, l)));
+            }
+        }
+        for k in 0..self.edges.len() {
+            let [a, b] = self.edges[k].ends;
+            if a == b || of[k].is_empty() {
+                continue;
+            }
+            let c = &self.edges[k].curve;
+            let long: f64 = (0..8).map(|i| (c.at((i + 1) as f64 / 8.0) - c.at(i as f64 / 8.0)).norm()).sum();
+            // blunt tip of a needle: the neighbours run off in the same direction,
+            // or one of them turns back along the short edge
+            let tip = |&(f, l): &(usize, usize)| {
+                let lp = &self.faces[f].loops[l];
+                let n = lp.len();
+                let Some(i) = lp.iter().position(|x| x.0 == k).filter(|_| n > 3) else { return false };
+                let ((e, x), (g, y)) = (lp[(i + n - 1) % n], lp[(i + 1) % n]);
+                let mut along = (c.at(1.0) - c.at(0.0)).unit();
+                if !lp[i].1 {
+                    along = -along;
+                }
+                let away = |e: usize, start: bool| {
+                    let c = &self.edges[e].curve;
+                    if start { (c.at(0.25) - c.at(0.0)).unit() } else { (c.at(0.75) - c.at(1.0)).unit() }
+                };
+                let (p, q) = (away(e, !x), away(g, y));
+                p.dot(q).max(p.dot(along)).max(-q.dot(along)) > 0.7
+            };
+            if long > limit && (long > 2.0 * limit || !of[k].iter().any(tip)) {
+                continue;
+            }
+            // arcs cannot follow a moved end
+            let free = |v: usize| at[v].iter().all(|&e| e == k || !matches!(self.edges[e].curve, Curve::Conic { .. }));
+            let (gone, keep) = match (free(a), free(b)) {
+                (true, true) if at[a].len() > at[b].len() => (b, a),
+                (true, _) => (a, b),
+                (_, true) => (b, a),
+                _ => continue,
+            };
+            let other = |e: usize, v: usize| self.edges[e].ends[usize::from(self.edges[e].ends[0] == v)];
+            let double = at[gone].iter().any(|&e| e != k && (other(e, gone) == keep || other(e, gone) == gone));
+            // a triangle becomes a sliver, which is dropped afterwards
+            let small = of[k].iter().any(|&(f, l)| self.faces[f].loops[l].len() + self.faces[f].loops.len() < 4);
+            // no other face may touch itself then
+            let touch = at[gone].iter().filter(|&&e| e != k).flat_map(|&e| &of[e]).any(|x| {
+                !of[k].contains(x) && at[keep].iter().any(|&e| of[e].contains(x))
+            });
+            let move_by = self.vertices[keep] - self.vertices[gone];
+            let short = at[gone].iter().any(|&e| {
+                e != k && (self.edges[e].curve.at(1.0) - self.edges[e].curve.at(0.0)).norm() < 1.5 * move_by.norm()
+            });
+            if double || small || short || touch {
+                continue;
+            }
+            for e in std::mem::take(&mut at[gone]) {
+                if e == k {
+                    continue;
+                }
+                let edge = &mut self.edges[e];
+                let first = edge.ends[0] == gone;
+                edge.ends[usize::from(!first)] = keep;
+                match &mut edge.curve {
+                    Curve::Line { a, b } => *(if first { a } else { b }) = self.vertices[keep],
+                    Curve::Spline(s) => {
+                        let n = s.nodes.len() - 1;
+                        s.nodes[if first { 0 } else { n }].p = self.vertices[keep].0;
+                    }
+                    Curve::Conic { .. } => {}
+                }
+                at[keep].push(e);
+            }
+            at[keep].retain(|&e| e != k);
+            for (f, l) in std::mem::take(&mut of[k]) {
+                self.faces[f].loops[l].retain(|x| x.0 != k);
+            }
+        }
+    }
+
+    /// Vertices where the contour turns back onto itself.  Kernels reject such
+    /// needles, because the tolerance zones of both edges overlap.
+    fn spikes(&self, f: &Face, s: &Surface, tol: f64) -> Vec<usize> {
+        let mut out = Vec::new();
+        for lp in f.loops.iter().filter(|l| l.len() > 1) {
+            for i in 0..lp.len() {
+                let ((e, a), (g, b)) = (lp[i], lp[(i + 1) % lp.len()]);
+                // both seen from their common vertex
+                let line = |e: usize, start: bool| -> Vec<V3> {
+                    let at = |i: usize| i as f64 / 16.0;
+                    (0..=16).map(|i| self.edges[e].curve.at(if start { at(i) } else { 1.0 - at(i) })).collect()
+                };
+                let (p, q) = (line(e, !a), line(g, b));
+                let zone = s.max_dist(&p) + s.max_dist(&q);
+                let long = |p: &[V3]| p.windows(2).map(|w| (w[1] - w[0]).norm()).sum::<f64>();
+                let (p, q) = if long(&p) < long(&q) { (p, q) } else { (q, p) };
+                let limit = zone.max(1.5 * tol).min(0.15 * long(&p));
+                let near = |x: V3| {
+                    q.windows(2).any(|w| {
+                        let d = w[1] - w[0];
+                        let s = ((x - w[0]).dot(d) / d.norm2().max(1e-300)).clamp(0.0, 1.0);
+                        (w[0] + d * s - x).norm() <= limit
+                    })
+                };
+                if e != g && p.iter().all(|&x| near(x)) {
+                    out.push(self.edges[e].ends[usize::from(a)]);
+                }
+            }
+        }
+        out
+    }
+
     /// Joins edges between which a face is thinner than `tol`: the contour runs
     /// to a point and straight back.  Faces that consist of nothing else vanish.
     fn drop_slivers(&mut self, tol: f64) {
@@ -228,6 +355,12 @@ impl Brep {
             let lp = &mut self.faces[f].loops[l];
             let j = (i + 1) % lp.len();
             let ((keep, a), (gone, b)) = (lp[i], lp[j]);
+            if keep == gone && lp.len() > 2 {
+                // there and back along the same edge
+                lp.remove(i.max(j));
+                lp.remove(i.min(j));
+                continue;
+            }
             lp.remove(i.max(j));
             lp.remove(i.min(j));
             if lp.is_empty() {
@@ -248,13 +381,16 @@ impl Brep {
     fn sliver(&self, tol: f64) -> Option<(usize, usize, usize)> {
         for (f, face) in self.faces.iter().enumerate() {
             for (l, lp) in face.loops.iter().enumerate() {
-                if lp.len() < 2 || (lp.len() == 2 && face.loops.len() > 1) {
+                if lp.len() < 2 {
                     continue;
                 }
                 for i in 0..lp.len() {
                     let ((e, a), (g, b)) = (lp[i], lp[(i + 1) % lp.len()]);
                     let from = self.edges[e].ends[usize::from(!a)];
                     let to = self.edges[g].ends[usize::from(b)];
+                    if e == g && a != b {
+                        return Some((f, l, i));
+                    }
                     if e != g && from == to && self.edges[e].ends[0] != self.edges[e].ends[1] && self.alike(e, g, tol) {
                         return Some((f, l, i));
                     }

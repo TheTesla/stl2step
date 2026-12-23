@@ -253,10 +253,16 @@ einfachere Kurve zu werden.
 **Reparatur.** Konturen einer Fläche dürfen sich nicht kreuzen und ihre Fläche
 nicht um mehr als 8 t verlassen. Andernfalls werden sie mit weniger Freiheit neu
 gebaut: ohne Glättung, dann als Polygonzug auf dem Schnitt, dann als Netzkanten.
-Gelingt auch das nicht (Kreuzungen oder 25 t Abstand), werden die angrenzenden
-Dreiecke zu Ebenen, und der Aufbau beginnt erneut, höchstens dreimal.
-Kantenpaare, die innerhalb 2 t zu einer Spitze und zurück laufen, werden
-vereint.
+Zum Schluss werden Kanten unter 3 t zu einem Punkt zusammengezogen, bis 6 t, wo
+die Kontur zurückklappt; CAD-Kerne sehen dort sonst eine Kreuzung. Kantenpaare,
+die innerhalb 3 t zu einer Spitze und zurück laufen, werden vereint.
+
+Als gescheitert gelten dann noch Kreuzungen, Nadeln, die dünner sind als die
+Toleranzbereiche ihrer Kanten, und Abstände von 25 t (5 t bei speziellen Flächen
+bis 60 Dreiecke). Die angrenzenden Dreiecke gehen an einen Nachbarn, auf den sie
+innerhalb 4 t passen, sonst werden sie Ebenen, und der Aufbau beginnt erneut,
+höchstens fünfmal. Ab dem zweiten Mal werden scheiternde Flächen bis 60 Dreiecke
+ganz aufgegeben.
 
 ## 6 Muster
 

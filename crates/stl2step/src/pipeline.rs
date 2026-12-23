@@ -171,11 +171,27 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         let (brep, bad) = brep::build(&m, &region, &surf, &p);
         lap("contours");
         round += 1;
-        if bad.is_empty() || round > 3 {
+        if bad.is_empty() || round > 5 {
             break (region, surf, groups, points, brep);
         }
-        // last resort: facets where no contour fits
-        bad.iter().for_each(|&i| seg.region[i as usize] = NONE);
+        // small surfaces that fail twice are accidental
+        let mut bad = bad;
+        if round > 1 {
+            let fail: std::collections::HashSet<u32> = bad.iter().map(|&i| region[i as usize]).collect();
+            bad.extend(fail.iter().map(|&r| &groups[r as usize]).filter(|g| g.len() <= 60).flatten());
+        }
+        // a neighbour may take them, the last resort are facets
+        for &i in &bad {
+            let i = i as usize;
+            let own = seg.region[i];
+            let fits = |r: u32| {
+                let s = &seg.surf[r as usize];
+                s.max_dist(&m.tri(i)) <= 4.0 * p.tol
+                    && (m.height[i] < 4.0 * p.tol || s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i]) > 0.8)
+            };
+            let mut near = m.adj[i].iter().filter(|&&j| j != NONE).map(|&j| seg.region[j as usize]);
+            seg.region[i] = near.find(|&r| r != NONE && r != own && fits(r)).unwrap_or(NONE);
+        }
         for g in flatten(&m, &fac, &mut seg.free(), &Params { loose: false, tol: 10.0 * noise, ..p }) {
             seg.put(g);
         }
