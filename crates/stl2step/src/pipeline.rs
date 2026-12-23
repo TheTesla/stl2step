@@ -105,8 +105,8 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     let fac = Facets::find(&m, 2.0 * noise);
     let (special, planes) = segment(&m, &fac, &p);
     lap("special surfaces");
-    let mut seg = Segmentation::new(&m, special);
-    seg.sweep(&m, &fac, planes, &p);
+    let mut seg = Segmentation::new(&m, special, planes);
+    seg.sweep(&m, &fac, &p);
     lap("swept surfaces");
     if let Some(t) = user.or_else(|| seg.automatic(&m, &fac, &p)).filter(|&t| t > 12.0 * noise) {
         (p.tol, p.loose) = (t, true);
@@ -114,16 +114,16 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         // facets as they are; merging decides what belongs together
         let exact = Params { loose: false, tol: 10.0 * noise, ..p };
         let rest = flatten(&m, &fac, &mut seg.free(), &exact);
-        seg.unite(&m, rest, planes, &p);
+        seg.unite(&m, rest, &p);
         lap("merging");
-        seg.sweep(&m, &fac, planes, &p);
-        seg.absorb(&m, planes, &p);
+        seg.sweep(&m, &fac, &p);
+        seg.absorb(&m, &p);
         lap("tolerant sweeps");
         for g in flatten(&m, &fac, &mut seg.free(), &exact) {
             seg.put(g);
         }
         seg.close_creases(&m, &p);
-        seg.sweep_crumbs(&m, planes, &p);
+        seg.sweep_crumbs(&m, &p);
         seg.tidy(&m, &p);
     } else {
         seg.dissolve(&m, &fac, &p);
@@ -186,23 +186,29 @@ fn range(p: &[V3], c: V3, z: V3) -> [f64; 2] {
 struct Segmentation {
     region: Vec<u32>,
     surf: Vec<Surface>,
+    /// Certain planes, which nothing may replace.
+    fixed: Vec<bool>,
 }
 
 impl Segmentation {
-    fn new(m: &Mesh, patches: Vec<Patch>) -> Self {
-        let mut s = Segmentation { region: vec![NONE; m.t.len()], surf: Vec::new() };
+    /// The first `planes` patches are certain planes.
+    fn new(m: &Mesh, patches: Vec<Patch>, planes: usize) -> Self {
+        let mut s = Segmentation { region: vec![NONE; m.t.len()], surf: Vec::new(), fixed: Vec::new() };
         patches.into_iter().for_each(|g| s.put(g));
+        s.fixed[..planes].fill(true);
         s
     }
 
     fn put(&mut self, g: Patch) {
         g.1.iter().for_each(|&i| self.region[i as usize] = self.surf.len() as u32);
         self.surf.push(g.0);
+        self.fixed.push(false);
     }
 
     /// Merges freeform patches, planes and the left-over facets `rest`.
-    fn unite(&mut self, m: &Mesh, rest: Vec<Patch>, planes: usize, p: &Params) {
-        let part = |k: usize, s: &Surface| k < planes || matches!(s.kind, Plane | Freeform);
+    fn unite(&mut self, m: &Mesh, rest: Vec<Patch>, p: &Params) {
+        let fixed = self.fixed.clone();
+        let part = |k: usize, s: &Surface| fixed[k] || matches!(s.kind, Plane | Freeform);
         let mut own: Vec<Vec<u32>> = vec![Vec::new(); self.surf.len()];
         for (i, r) in self.region.iter_mut().enumerate() {
             if *r != NONE && part(*r as usize, &self.surf[*r as usize]) {
@@ -214,10 +220,13 @@ impl Segmentation {
             .into_iter()
             .enumerate()
             .filter(|(_, t)| !t.is_empty())
-            .map(|(k, t)| Candidate { patch: (self.surf[k].clone(), t), exact: k < planes })
+            .map(|(k, t)| Candidate { patch: (self.surf[k].clone(), t), exact: fixed[k] })
             .collect();
         start.extend(rest.into_iter().map(|patch| Candidate { patch, exact: false }));
-        merge(m, start, p).into_iter().for_each(|g| self.put(g));
+        for c in merge(m, start, p) {
+            self.put(c.patch);
+            *self.fixed.last_mut().unwrap() = c.exact;
+        }
     }
 
     fn free(&self) -> Vec<bool> {
@@ -234,16 +243,16 @@ impl Segmentation {
     ///
     /// A swept surface wins if its description is shorter than that of all the
     /// surfaces and left-over facets it replaces (minimum description length).
-    /// The first `planes` surfaces are certain and never replaced.
-    fn sweep(&mut self, m: &Mesh, fac: &Facets, planes: usize, p: &Params) {
-        let open: Vec<bool> = self.region.iter().map(|&r| r == NONE || r as usize >= planes).collect();
+    fn sweep(&mut self, m: &Mesh, fac: &Facets, p: &Params) {
+        let open: Vec<bool> = self.region.iter().map(|&r| r == NONE || !self.fixed[r as usize]).collect();
         let mut busy = vec![false; m.t.len()];
         for c in smooth_components(m, &open, p.max_angle) {
             let left: Vec<u32> = c.iter().copied().filter(|&i| self.region[i as usize] == NONE).collect();
             let mut r: Vec<u32> = c.iter().map(|&i| self.region[i as usize]).collect();
             r.sort_unstable();
             r.dedup();
-            if fac.count(&left) >= 4 || r.len() > 30 {
+            let swept = r.iter().filter(|&&r| r != NONE && self.surf[r as usize].kind >= Extrusion).count();
+            if fac.count(&left) >= 4 || r.len() > 30 || swept > 1 {
                 c.iter().for_each(|&i| busy[i as usize] = true);
             }
         }
@@ -254,7 +263,7 @@ impl Segmentation {
             let left: Vec<u32> = tris.iter().copied().filter(|&i| self.region[i as usize] == NONE).collect();
             let mut old = FACET * fac.count(&left);
             hit.retain(|&r, n| r != NONE && 2 * *n > size[r as usize]);
-            hit.retain(|&r, _| r as usize >= planes);
+            hit.retain(|&r, _| !self.fixed[r as usize]);
             old += hit.keys().map(|&r| cost(&self.surf[r as usize])).sum::<usize>();
             if cost(&s) < old {
                 self.region.iter_mut().filter(|r| hit.contains_key(r)).for_each(|r| *r = NONE);
@@ -343,7 +352,7 @@ impl Segmentation {
     }
 
     /// Curved surfaces take over neighbours that lie on them completely.
-    fn absorb(&mut self, m: &Mesh, planes: usize, p: &Params) {
+    fn absorb(&mut self, m: &Mesh, p: &Params) {
         for _ in 0..4 {
             let size = self.sizes();
             // regions that violate a neighbouring surface
@@ -358,7 +367,7 @@ impl Segmentation {
                         continue;
                     }
                     let (a, b) = (self.region[i], self.region[j as usize]);
-                    if a != b && b as usize >= planes && size[a as usize] >= size[b as usize] {
+                    if a != b && !self.fixed[b as usize] && size[a as usize] >= size[b as usize] {
                         let ok = near.entry((b, a)).or_insert(true);
                         *ok = *ok && good(&self.surf[a as usize], j as usize);
                     }
@@ -390,12 +399,12 @@ impl Segmentation {
 
     /// Gives crumbs of a few small triangles to the neighbour with the longest
     /// common contour, as long as the deviation stays negligible.
-    fn sweep_crumbs(&mut self, m: &Mesh, planes: usize, p: &Params) {
+    fn sweep_crumbs(&mut self, m: &Mesh, p: &Params) {
         for _ in 0..3 {
             let size = self.sizes();
             let mut small: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
             for (i, &r) in self.region.iter().enumerate() {
-                if r != NONE && size[r as usize] <= 6 && r as usize >= planes {
+                if r != NONE && size[r as usize] <= 6 && !self.fixed[r as usize] {
                     small.entry(r).or_default().push(i as u32);
                 }
             }
@@ -414,13 +423,15 @@ impl Segmentation {
                 let pts = m.points(&tris);
                 let mut order: Vec<(u32, f64)> = near.into_iter().collect();
                 order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                // islands are mesh defects rather than features
+                let slack = if order.len() == 1 { 12.0 } else { 4.0 };
                 let fits = |s: &Surface| {
                     // border vertices may lie on another neighbour
                     let far = s.max_dist(&pts);
-                    far <= 4.0 * p.tol
+                    far <= slack * p.tol
                         && tris.iter().all(|&i| {
                             let i = i as usize;
-                            m.height[i] < 6.0 * p.tol || s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i]) > 0.6
+                            m.height[i] < 1.5 * slack * p.tol || s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i]) > 0.6
                         })
                 };
                 if let Some(&(to, _)) = order.iter().find(|o| fits(&self.surf[o.0 as usize])) {

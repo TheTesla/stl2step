@@ -53,7 +53,7 @@ fn unite(m: &Mesh, a: &Candidate, b: &Candidate, p: &Params) -> Option<(usize, S
 }
 
 /// Merges neighbouring patches while the description gets shorter.
-pub fn merge(m: &Mesh, start: Vec<Candidate>, p: &Params) -> Vec<Patch> {
+pub fn merge(m: &Mesh, start: Vec<Candidate>, p: &Params) -> Vec<Candidate> {
     let c_max = (1.05 * p.max_angle).cos();
     let mut owner = vec![NONE; m.t.len()];
     for (k, c) in start.iter().enumerate() {
@@ -135,7 +135,10 @@ pub fn merge(m: &Mesh, start: Vec<Candidate>, p: &Params) -> Vec<Patch> {
         todo.sort_unstable();
         todo.dedup();
     }
-    node.into_par_iter().flatten().map(|c| if c.exact { c.patch } else { overlap(m, special(m, c.patch, p), p) }).collect()
+    node.into_par_iter()
+        .flatten()
+        .map(|c| if c.exact { c } else { Candidate { patch: overlap(m, special(m, c.patch, p), p), exact: false } })
+        .collect()
 }
 
 /// Replaces a freeform patch by a special surface if one fits as well.

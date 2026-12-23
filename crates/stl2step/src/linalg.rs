@@ -177,12 +177,16 @@ pub fn solve(a: &mut [f64], b: &mut [f64]) -> bool {
 }
 
 /// Cholesky solution for several right hand sides (`b[row][column]`).
+///
+/// Leading zeros of the rows are skipped, so band matrices (also with a few
+/// full rows at the end, as periodic splines give) take linear time.
 pub fn cholesky<const D: usize>(a: &mut [f64], b: &mut [[f64; D]]) -> bool {
     let n = b.len();
+    let first: Vec<usize> = (0..n).map(|i| (0..i).find(|&j| a[i * n + j] != 0.0).unwrap_or(i)).collect();
     for i in 0..n {
-        for j in 0..=i {
+        for j in first[i]..=i {
             let mut s = a[i * n + j];
-            for k in 0..j {
+            for k in first[i].max(first[j])..j {
                 s -= a[i * n + k] * a[j * n + k];
             }
             if i == j {
@@ -196,7 +200,7 @@ pub fn cholesky<const D: usize>(a: &mut [f64], b: &mut [[f64; D]]) -> bool {
         }
         for d in 0..D {
             let mut s = b[i][d];
-            for k in 0..i {
+            for k in first[i]..i {
                 s -= a[i * n + k] * b[k][d];
             }
             b[i][d] = s / a[i * n + i];
@@ -204,11 +208,10 @@ pub fn cholesky<const D: usize>(a: &mut [f64], b: &mut [[f64; D]]) -> bool {
     }
     for i in (0..n).rev() {
         for d in 0..D {
-            let mut s = b[i][d];
-            for k in i + 1..n {
-                s -= a[k * n + i] * b[k][d];
+            b[i][d] /= a[i * n + i];
+            for k in first[i]..i {
+                b[k][d] -= a[i * n + k] * b[i][d];
             }
-            b[i][d] = s / a[i * n + i];
         }
     }
     true

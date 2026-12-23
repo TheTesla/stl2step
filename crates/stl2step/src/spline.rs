@@ -117,7 +117,7 @@ impl<const D: usize> Spline<D> {
         (c, self.nodes.iter().map(|q| q.u).collect(), m)
     }
 
-    fn solve(pts: &[[f64; D]], u: &[f64], knots: &[f64], closed: bool, fix: bool) -> Option<Spline<D>> {
+    fn solve(pts: &[[f64; D]], u: &[f64], knots: &[f64], closed: bool, fix: bool, smooth: f64) -> Option<Spline<D>> {
         let n = knots.len();
         let m = if closed { n - 1 } else { n };
         let dim = 2 * m;
@@ -146,7 +146,7 @@ impl<const D: usize> Spline<D> {
         }
         // weak smoothing keeps intervals without data well behaved
         let mean = (knots[n - 1] - knots[0]) / (n - 1) as f64;
-        let w = 1e-10 * pts.len() as f64;
+        let w = smooth * pts.len() as f64;
         for i in 0..n - 1 {
             let j = (i + 1) % m;
             // difference of the end slopes and of slope and chord
@@ -181,8 +181,10 @@ impl<const D: usize> Spline<D> {
     /// Fits ordered points within `tol` using as few nodes as possible.
     ///
     /// Knots are halved where the error is too large.  `distinct` limits the
-    /// number of nodes to what the data can support.
-    pub fn fit(pts: &[[f64; D]], closed: bool, tol: f64, max_nodes: usize, fix: bool, distinct: usize) -> Option<Spline<D>> {
+    /// number of nodes to what the data can support.  With `robust`,
+    /// single points off a densely covered interval are ignored: they
+    /// are defects of the mesh and would only cause hooks.
+    pub fn fit(pts: &[[f64; D]], closed: bool, tol: f64, max_nodes: usize, fix: bool, robust: bool, distinct: usize) -> Option<Spline<D>> {
         let mut u = vec![0.0];
         for w in pts.windows(2) {
             u.push(u[u.len() - 1] + dist(&w[0], &w[1]));
@@ -191,17 +193,22 @@ impl<const D: usize> Spline<D> {
         if !(total > 0.0) {
             return None;
         }
+        let mut pts = pts.to_vec();
+        let mut spare = if robust { pts.len() / 30 } else { 0 };
         let limit = max_nodes.min((distinct / 2 + 1).max(2));
         let start = limit.min(if closed { 5 } else { 2 });
         let mut knots: Vec<f64> = (0..start).map(|i| total * i as f64 / (start - 1) as f64).collect();
         loop {
             let mut w = u.clone();
-            let mut best: Option<(Spline<D>, Vec<f64>, f64)> = None;
-            for _ in 0..4 {
-                let s = Self::solve(pts, &w, &knots, closed, fix)?;
+            let mut best: Option<(Spline<D>, Vec<f64>, f64, Vec<(usize, bool)>)> = None;
+            // The stiffest curve within the tolerance: without data in between,
+            // a weakly smoothed one may form hooks.
+            for smooth in if robust { [1e-5, 1e-7, 1e-10, 1e-10] } else { [1e-10; 4] } {
+                let s = Self::solve(&pts, &w, &knots, closed, fix, smooth)?;
                 let n = knots.len();
                 let mut err = vec![0.0; n - 1];
                 let mut worst: f64 = 0.0;
+                let mut place = Vec::with_capacity(pts.len());
                 for (p, w) in pts.iter().zip(w.iter_mut()) {
                     let (i, a) = s.locate(*w);
                     let (q, t) = (s.point(i, a), s.slope(i, a));
@@ -210,19 +217,33 @@ impl<const D: usize> Spline<D> {
                     let along = (0..D).map(|k| r[k] * t[k]).sum::<f64>() / tt;
                     let d = (0..D).map(|k| (r[k] - along * t[k]).powi(2)).sum::<f64>().sqrt();
                     err[i] = f64::max(err[i], d);
+                    place.push((i, d > tol));
                     worst = worst.max(d);
                     *w = (*w + along.clamp(-0.5, 0.5) * (knots[i + 1] - knots[i])).clamp(0.0, total);
                 }
                 if best.as_ref().is_none_or(|b| worst < b.2) {
-                    best = Some((s, err, worst));
+                    best = Some((s, err, worst, place));
                 }
                 if worst <= tol {
                     break;
                 }
             }
-            let (s, err, worst) = best?;
+            let (s, err, worst, place) = best?;
             if worst <= tol {
                 return Some(s);
+            }
+            let mut count = vec![[0usize; 2]; err.len()];
+            place.iter().for_each(|&(i, off)| count[i][off as usize] += 1);
+            let stray = |i: usize| count[i][1] > 0 && count[i][1] <= 2 && count[i][0] >= 6 * count[i][1];
+            let drop: Vec<bool> = place.iter().map(|&(i, off)| off && stray(i)).collect();
+            let n = drop.iter().filter(|&&d| d).count();
+            if n > 0 && n <= spare {
+                spare -= n;
+                let mut k = drop.iter();
+                pts.retain(|_| !k.next().unwrap());
+                let mut k = drop.iter();
+                u.retain(|_| !k.next().unwrap());
+                continue;
             }
             let room = limit.saturating_sub(knots.len());
             if room == 0 || !worst.is_finite() {

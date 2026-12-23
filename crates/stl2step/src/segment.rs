@@ -115,7 +115,7 @@ fn hull_corners(p: &mut Vec<[f64; 2]>, eps: f64) -> usize {
 /// two lines, one of a doubly curved surface is about as large as its smooth
 /// neighbours.  So planes have a convex hull with five or more corners and are
 /// clearly larger than the triangles around them.
-fn certain_plane(m: &Mesh, id: &[u32], tris: &[u32], p: &Params) -> bool {
+pub fn certain_plane(m: &Mesh, id: &[u32], tris: &[u32], p: &Params) -> bool {
     if tris.len() < 3 {
         return false;
     }

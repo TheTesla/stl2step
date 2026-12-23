@@ -173,7 +173,7 @@ pub fn circle_about(c: V3, z: V3, p: &[V3], f: Fit, closed: bool) -> Option<Curv
 /// Spline with few nodes; interpolates if the tolerance cannot be met.
 pub fn spline(p: &[V3], closed: bool, tol: f64) -> Curve {
     let q: Vec<[f64; 3]> = p.iter().map(|p| p.0).collect();
-    Curve::Spline(Spline::fit(&q, closed, tol, 80, true, q.len()).unwrap_or_else(|| Spline::interpolate(&q, closed)))
+    Curve::Spline(Spline::fit(&q, closed, tol, 80, true, false, q.len()).unwrap_or_else(|| Spline::interpolate(&q, closed)))
 }
 
 /// Largest `j` for which `fit(p[i..=j])` succeeds (gallop, then bisect).
