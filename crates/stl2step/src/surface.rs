@@ -69,6 +69,40 @@ fn dcubic(s: f64) -> [f64; 4] {
 }
 
 impl HeightField {
+    /// Adds cells until `[lo, hi]` is covered.  The new cells continue the
+    /// polynomials at the border, so the surface itself does not change.
+    pub fn cover(&mut self, lo: [f64; 2], hi: [f64; 2]) {
+        const MAX: f64 = 8.0;
+        for k in 0..2 {
+            let end = self.origin[k] + self.step[k] * self.cells[k] as f64;
+            let before = ((self.origin[k] - lo[k]) / self.step[k]).ceil().clamp(0.0, MAX) as usize;
+            let after = ((hi[k] - end) / self.step[k]).ceil().clamp(0.0, MAX) as usize;
+            if before + after == 0 {
+                continue;
+            }
+            let (n, other) = (self.cells[k] + 3, self.cells[1 - k] + 3);
+            let len = n + before + after;
+            let place = |i: usize, o: usize, row: usize| if k == 0 { i * row + o } else { o * row + i };
+            let (old_row, new_row) = if k == 0 { (other, other) } else { (n, len) };
+            let mut net = vec![0.0; len * other];
+            for o in 0..other {
+                let mut c = vec![0.0; len];
+                (0..n).for_each(|i| c[before + i] = self.net[place(i, o, old_row)]);
+                // vanishing fourth differences
+                for i in (0..before).rev() {
+                    c[i] = 4.0 * c[i + 1] - 6.0 * c[i + 2] + 4.0 * c[i + 3] - c[i + 4];
+                }
+                for i in before + n..len {
+                    c[i] = 4.0 * c[i - 1] - 6.0 * c[i - 2] + 4.0 * c[i - 3] - c[i - 4];
+                }
+                (0..len).for_each(|i| net[place(i, o, new_row)] = c[i]);
+            }
+            self.net = net;
+            self.origin[k] -= before as f64 * self.step[k];
+            self.cells[k] += before + after;
+        }
+    }
+
     /// Cell and local parameter along direction `k`.
     #[inline]
     pub fn locate(&self, k: usize, x: f64) -> (usize, f64) {
@@ -627,4 +661,23 @@ pub fn motion_axis(cen: &[V3], nrm: &[V3], which: usize) -> Option<(V3, V3, f64)
     let d = red.eigen().1[which];
     let m = V3(std::array::from_fn(|i| -(0..3).map(|j| x[i][j] * d[j]).sum::<f64>()));
     Some((o + d.cross(m) * s, d, d.dot(m) * s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covering_more_does_not_change_the_height_field() {
+        let cells = [3, 5];
+        let net = (0..6 * 8).map(|i| ((i * 37 % 11) as f64).sin()).collect();
+        let f = HeightField { net, cells, origin: [1.0, -2.0], step: [0.5, 0.25] };
+        let mut g = f.clone();
+        g.cover([0.2, -2.6], [3.4, 0.1]);
+        assert!(g.cells[0] > 3 && g.cells[1] > 5);
+        for (x, y) in [(1.1, -1.9), (2.4, -0.8), (0.3, -2.5), (3.3, 0.05), (1.7, -2.3)] {
+            let (a, b) = (f.eval(x, y), g.eval(x, y));
+            assert!((a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-8 && (a.2 - b.2).abs() < 1e-8);
+        }
+    }
 }

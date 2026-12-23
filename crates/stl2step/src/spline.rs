@@ -260,8 +260,14 @@ impl<const D: usize> Spline<D> {
 }
 
 impl Spline<2> {
-    /// Signed distance and unit normal (to the right of the curve).
-    pub fn distance(&self, x: f64, y: f64) -> (f64, f64, f64) {
+    /// Parameter of the closest point.
+    pub fn foot(&self, x: f64, y: f64) -> f64 {
+        let (i, s) = self.nearest(x, y);
+        self.nodes[i].u + s * (self.nodes[i + 1].u - self.nodes[i].u)
+    }
+
+    /// Segment and position (0..1) of the closest point.
+    fn nearest(&self, x: f64, y: f64) -> (usize, f64) {
         let n = self.nodes.len() - 1;
         let (mut best, mut seg, mut par) = (f64::INFINITY, 0, 0.0);
         for i in 0..n {
@@ -298,6 +304,14 @@ impl Spline<2> {
             p = self.point(seg, par);
             t = self.slope(seg, par);
         }
+        (seg, par)
+    }
+
+    /// Signed distance and unit normal (to the right of the curve).
+    pub fn distance(&self, x: f64, y: f64) -> (f64, f64, f64) {
+        let n = self.nodes.len() - 1;
+        let (seg, par) = self.nearest(x, y);
+        let (p, t) = (self.point(seg, par), self.slope(seg, par));
         let l = (t[0] * t[0] + t[1] * t[1]).sqrt() + 1e-300;
         let (nx, ny) = (t[1] / l, -t[0] / l);
         let (ex, ey) = (x - p[0], y - p[1]);

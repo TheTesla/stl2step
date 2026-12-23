@@ -93,6 +93,26 @@ fn tame(c: Curve, pts: &[V3]) -> Vec<Curve> {
     pts.windows(2).map(|w| Curve::Line { a: w[0], b: w[1] }).collect()
 }
 
+/// Triangles at the border of a region whose vertices can not be moved onto
+/// the surface of the region.  They would tear the contour off the surface.
+pub fn misfits(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> Vec<u32> {
+    let mut b = Builder::new(m, region, surf, p);
+    b.chains();
+    let limit = 8.0 * p.tol;
+    let mut out: Vec<u32> = b
+        .around
+        .iter()
+        .flat_map(|(&v, on)| {
+            let q = b.moved(v, on);
+            let a = m.vs[v as usize] as usize..m.vs[v as usize + 1] as usize;
+            m.vt[a].iter().copied().filter(move |&t| surf[region[t as usize] as usize].dist(q) > limit)
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 struct Chain {
     seq: Vec<u32>,
     sig: Vec<u32>,
@@ -107,6 +127,8 @@ struct Builder<'a> {
     edge_tol: f64,
     around: HashMap<u32, Vec<u32>>,
     vertex_of: HashMap<u32, usize>,
+    /// Corners that keep their mesh position.
+    pinned: HashSet<u32>,
     out: Brep,
 }
 
@@ -116,17 +138,10 @@ struct Builder<'a> {
 /// contours are derived again with less freedom.
 pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> Brep {
     let mut care: Vec<u8> = Vec::new();
+    let mut pinned: HashSet<u32> = HashSet::new();
     loop {
-        let mut b = Builder {
-            m,
-            region,
-            surf,
-            p,
-            edge_tol: (2.0 * p.tol).max(4.0 * p.noise),
-            around: HashMap::new(),
-            vertex_of: HashMap::new(),
-            out: Brep::default(),
-        };
+        let mut b = Builder::new(m, region, surf, p);
+        b.pinned = pinned.clone();
         let (half, chains) = b.chains();
         care.resize(chains.len(), 0);
         let mut start: HashMap<(u32, u32), (usize, bool)> = HashMap::new();
@@ -146,9 +161,12 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> Brep {
         let mut again = false;
         for e in b.out.crossings(surf) {
             let c = &mut care[chain_of[e]];
+            let seq = &chains[chain_of[e]].seq;
             if *c < 3 {
                 *c += 1;
                 again = true;
+            } else {
+                again |= pinned.insert(seq[0]) | pinned.insert(seq[seq.len() - 1]);
             }
         }
         if !again {
@@ -229,7 +247,21 @@ impl Brep {
     }
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    fn new(m: &'a Mesh, region: &'a [u32], surf: &'a [Surface], p: &'a Params) -> Self {
+        Builder {
+            m,
+            region,
+            surf,
+            p,
+            edge_tol: (2.0 * p.tol).max(4.0 * p.noise),
+            around: HashMap::new(),
+            vertex_of: HashMap::new(),
+            pinned: HashSet::new(),
+            out: Brep::default(),
+        }
+    }
+
     /// Region border half edges and maximal vertex sequences between the same
     /// set of regions.
     fn chains(&mut self) -> (Vec<(u32, u8)>, Vec<Chain>) {
@@ -325,7 +357,7 @@ impl Builder<'_> {
         if let Some(&v) = self.vertex_of.get(&i) {
             return v;
         }
-        let q = self.moved(i, &self.around[&i]);
+        let q = if self.pinned.contains(&i) { self.m.v[i as usize] } else { self.moved(i, &self.around[&i]) };
         self.out.vertices.push(q);
         self.vertex_of.insert(i, self.out.vertices.len() - 1);
         self.out.vertices.len() - 1

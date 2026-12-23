@@ -106,6 +106,19 @@ fn fit_profile(s: &Surface, pts: &[V3], tol: f64, rough: bool) -> Option<Spline<
         }
     }
     r.push(q[q.len() - 1]);
+    if rough {
+        // Scatter may shuffle neighbours, which folds the curve: sort along a
+        // coarser fit.
+        if let Some(c) = Spline::fit(&r, closed, 8.0 * tol, 60, false, true, distinct) {
+            let n = r.len() - closed as usize;
+            let mut at: Vec<(f64, [f64; 2])> = r[..n].iter().map(|q| (c.foot(q[0], q[1]), *q)).collect();
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            r = at.into_iter().map(|a| a.1).collect();
+            if closed {
+                r.push(r[0]);
+            }
+        }
+    }
     let mut prof = Spline::fit(&r, closed, 0.8 * tol, if rough { 90 } else { 160 }, false, rough, distinct).or_else(|| {
         // few exact rings: interpolate them
         (r.len() <= 200 && distinct + 1 >= r.len()).then(|| Spline::interpolate(&r, closed))

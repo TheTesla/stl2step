@@ -124,7 +124,19 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         }
         seg.close_creases(&m, &p);
         seg.sweep_crumbs(&m, &p);
+        seg.close_creases(&m, &p);
         seg.tidy(&m, &p);
+        for _ in 0..4 {
+            let bad = brep::misfits(&m, &seg.region, &seg.surf, &p);
+            let bad: Vec<u32> = bad.into_iter().filter(|&i| !seg.fixed[seg.region[i as usize] as usize]).collect();
+            if bad.is_empty() {
+                break;
+            }
+            bad.iter().for_each(|&i| seg.region[i as usize] = NONE);
+            for g in flatten(&m, &fac, &mut seg.free(), &exact) {
+                seg.put(g);
+            }
+        }
     } else {
         seg.dissolve(&m, &fac, &p);
         for g in freeform(&m, &fac, &seg.free(), &p) {
@@ -145,6 +157,23 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     let brep = brep::build(&m, &region, &surf, &p);
     lap("contours");
     let extra = if opt.construction { construction(&surf, &points, tol) } else { Vec::new() };
+    // surfaces have to reach their contours, not only their mesh points
+    let mut points = points;
+    for f in &brep.faces {
+        for &(e, _) in f.loops.iter().flatten() {
+            points[f.surface].extend((0..=16).map(|i| brep.edges[e].curve.at(i as f64 / 16.0)));
+        }
+    }
+    for (s, q) in surf.iter_mut().zip(&points) {
+        if let Some(f) = s.field.clone() {
+            let q: Vec<V3> = q.iter().map(|&q| s.local(q)).collect();
+            let ext = |k: usize| q.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |r, q| [r[0].min(q[k]), r[1].max(q[k])]);
+            let (x, y) = (ext(0), ext(1));
+            let mut f = (*f).clone();
+            f.cover([x[0] - tol, y[0] - tol], [x[1] + tol, y[1] + tol]);
+            s.field = Some(std::sync::Arc::new(f));
+        }
+    }
     let spans: Vec<[f64; 2]> = surf
         .iter()
         .zip(&points)
@@ -448,32 +477,53 @@ impl Segmentation {
     /// Triangles that merely truncate a sharp edge are given to one of the
     /// adjacent surfaces; the contour is later moved to their intersection.
     fn close_creases(&mut self, m: &Mesh, p: &Params) {
-        for _ in 0..3 {
+        for _ in 0..10 {
+            // single facets are nothing but unrecognised triangles
+            let size = self.sizes();
+            let crumb = |r: u32| r == NONE || size[r as usize] <= 2 && !self.fixed[r as usize];
             let mut change = Vec::new();
             for i in 0..m.t.len() {
-                if self.region[i] != NONE {
+                if !crumb(self.region[i]) {
                     continue;
                 }
                 let mut near: Vec<u32> = m.t[i]
                     .iter()
                     .flat_map(|&v| &m.vt[m.vs[v as usize] as usize..m.vs[v as usize + 1] as usize])
                     .map(|&j| self.region[j as usize])
-                    .filter(|&r| r != NONE)
+                    .filter(|&r| !crumb(r))
                     .collect();
                 near.sort_unstable();
                 near.dedup();
-                let on = m.tri(i).iter().all(|&q| near.iter().any(|&r| self.surf[r as usize].dist(q) <= p.tol));
-                if near.len() < 2 || !on {
+                let on = m.tri(i).iter().all(|&q| near.iter().any(|&r| self.surf[r as usize].dist(q) <= 2.0 * p.tol));
+                if near.is_empty() || !on {
                     continue;
                 }
                 let fit = |r: u32| {
                     let s = &self.surf[r as usize];
                     s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i])
                 };
+                // the contour needs a nearby intersection of both surfaces
+                let t = m.tri(i);
+                let reach = ((t[1] - t[0]).norm() + (t[2] - t[1]).norm() + (t[0] - t[2]).norm()) / 3.0;
+                let meets = |r: u32| {
+                    let s = &self.surf[r as usize];
+                    t.iter().all(|&q| {
+                        s.dist(q) <= 2.0 * p.tol
+                            || near.iter().any(|&o| {
+                                let o = &self.surf[o as usize];
+                                if o.dist(q) > 2.0 * p.tol {
+                                    return false;
+                                }
+                                let (x, rest) = crate::brep::project(q, &[s, o], p.noise);
+                                rest <= p.tol && (x - q).norm() <= 0.7 * reach
+                            })
+                    })
+                };
                 let best = m.adj[i]
                     .iter()
-                    .filter(|&&j| j != NONE && self.region[j as usize] != NONE)
+                    .filter(|&&j| j != NONE && !crumb(self.region[j as usize]))
                     .map(|&j| self.region[j as usize])
+                    .filter(|&r| meets(r))
                     .max_by(|&a, &b| fit(a).total_cmp(&fit(b)));
                 if let Some(r) = best.filter(|&r| fit(r) > 0.5) {
                     change.push((i, r));
