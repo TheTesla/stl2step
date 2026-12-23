@@ -325,6 +325,35 @@ impl Spline<2> {
         (d, nx, ny)
     }
 
+    /// Prolongs an open profile straight on until no point lies beyond its ends.
+    pub fn cover(&mut self, pts: &[[f64; 2]], pad: f64) {
+        for front in [false, true] {
+            let n = self.nodes.len();
+            let q = self.nodes[if front { 0 } else { n - 1 }];
+            let out = if front { [-q.t[0], -q.t[1]] } else { [q.t[0], q.t[1]] };
+            let v = out[0].hypot(out[1]);
+            let far = pts
+                .iter()
+                .filter(|p| {
+                    let u = self.foot(p[0], p[1]);
+                    let end = if front { self.nodes[0].u } else { self.nodes[n - 1].u };
+                    (u - end).abs() <= 1e-9 * (self.nodes[n - 1].u - self.nodes[0].u)
+                })
+                .map(|p| ((p[0] - q.p[0]) * out[0] + (p[1] - q.p[1]) * out[1]) / v)
+                .fold(0.0, f64::max);
+            if far <= 0.0 || v <= 0.0 {
+                continue;
+            }
+            let d = (far + pad) / v;
+            let node = Node {
+                p: std::array::from_fn(|k| if k < 2 { q.p[k] + d * out[k] } else { q.p[k] }),
+                t: q.t,
+                u: if front { q.u - d } else { q.u + d },
+            };
+            self.nodes.insert(if front { 0 } else { n }, node);
+        }
+    }
+
     /// Prolongs an open profile so that contours stay on the surface.
     pub fn extend(&mut self, keep_positive: bool) {
         let n = self.nodes.len();

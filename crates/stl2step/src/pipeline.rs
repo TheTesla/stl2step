@@ -80,7 +80,11 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     let mut clock = Instant::now();
     let mut seconds = Vec::new();
     let mut lap = |name| {
-        seconds.push((name, clock.elapsed().as_secs_f64()));
+        let t = clock.elapsed().as_secs_f64();
+        match seconds.iter_mut().find(|x: &&mut (&'static str, f64)| x.0 == name) {
+            Some(x) => x.1 += t,
+            None => seconds.push((name, t)),
+        }
         clock = Instant::now();
     };
     let (mut lo, mut hi) = (V3([f64::INFINITY; 3]), V3([f64::NEG_INFINITY; 3]));
@@ -149,14 +153,26 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         lap("freeform surfaces");
     }
     let tol = p.tol;
-    let (region, mut surf) = connected(&m, seg.region, seg.surf);
-    let mut groups = vec![Vec::new(); surf.len()];
-    region.iter().enumerate().for_each(|(i, &r)| groups[r as usize].push(i as u32));
-    let points: Vec<Vec<V3>> = groups.iter().map(|g| m.points(g)).collect();
-    clean(&mut surf, &points, &groups, &p);
-    lap("clean-up");
-    let brep = brep::build(&m, &region, &surf, &p);
-    lap("contours");
+    let mut round = 0;
+    let (region, mut surf, groups, points, brep) = loop {
+        let (region, mut surf) = connected(&m, seg.region.clone(), seg.surf.clone());
+        let mut groups = vec![Vec::new(); surf.len()];
+        region.iter().enumerate().for_each(|(i, &r)| groups[r as usize].push(i as u32));
+        let points: Vec<Vec<V3>> = groups.iter().map(|g| m.points(g)).collect();
+        clean(&mut surf, &points, &groups, &p);
+        lap("clean-up");
+        let (brep, bad) = brep::build(&m, &region, &surf, &p);
+        lap("contours");
+        round += 1;
+        if bad.is_empty() || round > 3 {
+            break (region, surf, groups, points, brep);
+        }
+        // last resort: facets where no contour fits
+        bad.iter().for_each(|&i| seg.region[i as usize] = NONE);
+        for g in flatten(&m, &fac, &mut seg.free(), &Params { loose: false, tol: 10.0 * noise, ..p }) {
+            seg.put(g);
+        }
+    };
     let extra = if opt.construction { construction(&surf, &points, tol) } else { Vec::new() };
     // surfaces have to reach their contours, not only their mesh points
     let mut points = points;
@@ -173,6 +189,12 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
             let mut f = (*f).clone();
             f.cover([x[0] - tol, y[0] - tol], [x[1] + tol, y[1] + tol]);
             s.field = Some(std::sync::Arc::new(f));
+        }
+        if s.kind == Extrusion && s.profile.as_ref().is_some_and(|f| !f.closed) {
+            let q: Vec<[f64; 2]> = q.iter().map(|&q| s.local(q)).map(|q| [q[0], q[1]]).collect();
+            let mut f = (**s.profile.as_ref().unwrap()).clone();
+            f.cover(&q, 5.0 * tol);
+            s.profile = Some(std::sync::Arc::new(f));
         }
     }
     let spans: Vec<step::Span> = surf.iter().zip(&points).map(|(s, p)| step::Span::new(s, p, tol)).collect();

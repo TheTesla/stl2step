@@ -136,7 +136,10 @@ struct Builder<'a> {
 ///
 /// Smoothed contours may run into each other where faces are narrow.  Such
 /// contours are derived again with less freedom.
-pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> Brep {
+///
+/// Also returns the triangles along contours that still cross or leave their
+/// curved surface.
+pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, Vec<u32>) {
     let mut care: Vec<u8> = Vec::new();
     let mut pinned: HashSet<u32> = HashSet::new();
     loop {
@@ -156,7 +159,7 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> Brep {
         }
         b.faces(&half, &start, &parts);
         if !p.loose {
-            return b.out;
+            return (b.out, Vec::new());
         }
         let mut again = false;
         for e in b.out.crossings(surf) {
@@ -170,12 +173,99 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> Brep {
             }
         }
         if !again {
-            return b.out;
+            let mut out = b.out;
+            out.drop_slivers(2.0 * p.tol);
+            let mut bad: Vec<u32> = out
+                .faces
+                .par_iter()
+                .filter(|f| surf[f.surface].curved())
+                .flat_map_iter(|f| {
+                    let mut e = out.face_crossings(f, &surf[f.surface]);
+                    e.extend(out.stray_edges(f, &surf[f.surface], 25.0 * p.tol));
+                    let near: HashSet<u32> = e.iter().flat_map(|&e| chains[chain_of[e]].seq.iter().copied()).collect();
+                    let r = f.surface as u32;
+                    near.into_iter().flat_map(move |v| {
+                        m.vt[m.vs[v as usize] as usize..m.vs[v as usize + 1] as usize]
+                            .iter()
+                            .copied()
+                            .filter(move |&t| region[t as usize] == r)
+                    })
+                })
+                .collect();
+            bad.sort_unstable();
+            bad.dedup();
+            return (out, bad);
         }
     }
 }
 
 impl Brep {
+    /// Edges of a face that leave its surface by more than `limit`.
+    fn stray_edges(&self, f: &Face, s: &Surface, limit: f64) -> Vec<usize> {
+        let far = |e: usize| (1..8).any(|i| s.dist(self.edges[e].curve.at(i as f64 / 8.0)) > limit);
+        f.loops.iter().flatten().map(|x| x.0).filter(|&e| far(e)).collect()
+    }
+
+    /// Joins edges between which a face is thinner than `tol`: the contour runs
+    /// to a point and straight back.  Faces that consist of nothing else vanish.
+    fn drop_slivers(&mut self, tol: f64) {
+        while let Some((f, l, i)) = self.sliver(tol) {
+            let lp = &mut self.faces[f].loops[l];
+            let j = (i + 1) % lp.len();
+            let ((keep, a), (gone, b)) = (lp[i], lp[j]);
+            lp.remove(i.max(j));
+            lp.remove(i.min(j));
+            if lp.is_empty() {
+                self.faces[f].loops.remove(l);
+                if self.faces[f].loops.is_empty() {
+                    self.faces.remove(f);
+                }
+            }
+            // seen from the sliver one runs to the point, the other one back
+            let same = a != b;
+            for x in self.faces.iter_mut().flat_map(|f| &mut f.loops).flatten().filter(|x| x.0 == gone) {
+                *x = (keep, x.1 == same);
+            }
+        }
+    }
+
+    /// Face, loop and position of two such successive edges.
+    fn sliver(&self, tol: f64) -> Option<(usize, usize, usize)> {
+        for (f, face) in self.faces.iter().enumerate() {
+            for (l, lp) in face.loops.iter().enumerate() {
+                if lp.len() < 2 || (lp.len() == 2 && face.loops.len() > 1) {
+                    continue;
+                }
+                for i in 0..lp.len() {
+                    let ((e, a), (g, b)) = (lp[i], lp[(i + 1) % lp.len()]);
+                    let from = self.edges[e].ends[usize::from(!a)];
+                    let to = self.edges[g].ends[usize::from(b)];
+                    if e != g && from == to && self.edges[e].ends[0] != self.edges[e].ends[1] && self.alike(e, g, tol) {
+                        return Some((f, l, i));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Do two edges stay within `tol` of each other?
+    fn alike(&self, a: usize, b: usize, tol: f64) -> bool {
+        const N: usize = 16;
+        let line = |e: usize| -> Vec<V3> { (0..=N).map(|i| self.edges[e].curve.at(i as f64 / N as f64)).collect() };
+        let (p, q) = (line(a), line(b));
+        let near = |p: &[V3], q: &[V3]| {
+            p.iter().all(|&x| {
+                q.windows(2).any(|w| {
+                    let d = w[1] - w[0];
+                    let s = ((x - w[0]).dot(d) / d.norm2().max(1e-300)).clamp(0.0, 1.0);
+                    (w[0] + d * s - x).norm() <= tol
+                })
+            })
+        };
+        near(&p, &q) && near(&q, &p)
+    }
+
     /// Edges that intersect another edge of the same face or themselves.
     pub fn crossings(&self, surf: &[Surface]) -> Vec<usize> {
         let mut bad: Vec<usize> = self.faces.par_iter().flat_map_iter(|f| self.face_crossings(f, &surf[f.surface])).collect();

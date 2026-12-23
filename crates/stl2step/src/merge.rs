@@ -147,7 +147,8 @@ fn special(m: &Mesh, g: Patch, p: &Params) -> Patch {
         return g;
     }
     for k in [Cylinder, Cone, Sphere, Torus] {
-        if !p.enabled[k as usize] {
+        // a torus has enough parameters to fit any crumb of a blend
+        if !p.enabled[k as usize] || (k == Torus && g.1.len() < 40) {
             continue;
         }
         if let Some(s) = fit_patch(k, m, &g.1, p).filter(|s| has_evidence(s, m, &g.1, p.tol)) {
