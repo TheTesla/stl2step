@@ -44,7 +44,7 @@ def measure(path, tolerance, verify, out):
         return
     from stl2step.verify import compare
 
-    v = compare(dst, r.mesh, rep.tolerance)
+    v = compare(dst, r.mesh, rep.tolerance, samples=500)
     out.update(
         valid=v.valid,
         volume_error=v.volume / v.mesh_volume - 1 if rep.closed else None,

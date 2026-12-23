@@ -150,8 +150,8 @@ impl Writer {
         self.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{curve},#{v})"))
     }
 
-    /// `span` limits the local z range of helical surfaces.
-    fn surface(&mut self, s: &Surface, span: [f64; 2]) -> usize {
+    /// `span` limits helical surfaces.
+    fn surface(&mut self, s: &Surface, span: &Span) -> usize {
         let simple = match s.kind {
             Plane => Some(("PLANE", 0)),
             Cylinder => Some(("CYLINDRICAL_SURFACE", 1)),
@@ -190,7 +190,10 @@ impl Writer {
                 let a = self.add(format!("AXIS1_PLACEMENT('',#{p},#{d})"));
                 self.add(format!("SURFACE_OF_REVOLUTION('',#{c},#{a})"))
             }
-            Helical => self.helical(s, span),
+            Helical => match span.turn.and_then(|t| meridian(s, t, span.pitch)) {
+                Some(line) => self.strip(s, &line, span.turn.unwrap()),
+                None => self.helical(s, span.z),
+            },
             _ => self.height_field(s),
         }
     }
@@ -250,25 +253,45 @@ impl Writer {
         self.bicubic(&net, (&ku.0, &ku.1), (&kv.0, &kv.1), false)
     }
 
+    /// Meridian line (radius, height) under a screw motion between two angles.
+    fn strip(&mut self, s: &Surface, line: &Spline<2>, turn: [f64; 2]) -> usize {
+        let (c, ku, mu) = line.bspline();
+        let w = s.s[0];
+        let rmax = c.iter().map(|c| c[0]).fold(0.0, f64::max);
+        let h = (turn[1] - turn[0]) / w;
+        let (a, b) = (h.min(0.0), h.max(0.0));
+        let (mc, kv, mv) = self.screw(w, turn[0], [a, b], rmax).bspline();
+        let net: Vec<Vec<V3>> = c
+            .iter()
+            .map(|c| mc.iter().map(|m| s.world(v3(c[0] * m[0], c[0] * m[1], c[1] + m[2]))).collect())
+            .collect();
+        self.bicubic(&net, (&ku, &mu), (&kv, &mv), false)
+    }
+
+    /// Cosine and sine of `start + w * z` and `z` itself over a range of z.
+    fn screw(&self, w: f64, start: f64, range: [f64; 2], rmax: f64) -> Spline<3> {
+        // cubic Hermite interpolation of the unit circle: error a^4 / 384
+        let step = (384.0 * self.tol / 3.0 / rmax).powf(0.25).min(0.8);
+        let n = ((w.abs() * (range[1] - range[0]) / step).ceil() as usize).max(1);
+        Spline {
+            closed: false,
+            nodes: (0..=n)
+                .map(|i| {
+                    let z = range[0] + (range[1] - range[0]) * i as f64 / n as f64;
+                    let (sn, cs) = (start + w * z).sin_cos();
+                    Node { p: [cs, sn, z], t: [-w * sn, w * cs, 1.0], u: z }
+                })
+                .collect(),
+        }
+    }
+
     /// Screw motion of the profile; the rotation is a C1 cubic spline in z.
     fn helical(&mut self, s: &Surface, span: [f64; 2]) -> usize {
         let p = s.profile.as_ref().unwrap();
         let (c, ku, mu) = p.bspline();
         let w = s.s[0];
         let rmax = c.iter().map(|c| c[0].hypot(c[1])).fold(0.0, f64::max);
-        // cubic Hermite interpolation of the unit circle: error a^4 / 384
-        let step = (384.0 * self.tol / 3.0 / rmax).powf(0.25).min(0.8);
-        let n = ((w.abs() * (span[1] - span[0]) / step).ceil() as usize).max(1);
-        let motion = Spline {
-            closed: false,
-            nodes: (0..=n)
-                .map(|i| {
-                    let z = span[0] + (span[1] - span[0]) * i as f64 / n as f64;
-                    let (sn, cs) = (w * z).sin_cos();
-                    Node { p: [cs, sn, z], t: [-w * sn, w * cs, 1.0], u: z }
-                })
-                .collect(),
-        };
+        let motion = self.screw(w, 0.0, span, rmax);
         let (mc, kv, mv) = motion.bspline();
         let net: Vec<Vec<V3>> = c
             .iter()
@@ -367,7 +390,106 @@ pub fn describe(s: &Surface) -> String {
     }
 }
 
-/// Returns the complete STEP file.  `spans` holds the local z range of every
+/// Extent of a surface.
+pub struct Span {
+    /// Range along the local z axis.
+    z: [f64; 2],
+    /// Range of the angle, for helical surfaces that leave a gap.
+    turn: Option<[f64; 2]>,
+    /// Range of the height after turning back to the first angle.
+    pitch: [f64; 2],
+}
+
+impl Span {
+    pub fn new(s: &Surface, points: &[V3], tol: f64) -> Span {
+        let wide = |r: [f64; 2]| {
+            let pad = 0.02 * (r[1] - r[0]) + 5.0 * tol;
+            [r[0] - pad, r[1] + pad]
+        };
+        let none = [f64::INFINITY, f64::NEG_INFINITY];
+        let grow = |r: [f64; 2], x: f64| [r[0].min(x), r[1].max(x)];
+        let local: Vec<V3> = points.iter().map(|&p| s.local(p)).collect();
+        let mut out = Span { z: wide(local.iter().fold(none, |r, q| grow(r, q[2]))), turn: None, pitch: none };
+        if s.kind != Helical || local.is_empty() || !s.profile.as_ref().is_some_and(|p| p.closed) {
+            return out;
+        }
+        let mut angle: Vec<f64> = local.iter().map(|q| q[1].atan2(q[0])).collect();
+        angle.sort_by(f64::total_cmp);
+        angle.push(angle[0] + 2.0 * PI);
+        let gap = (1..angle.len()).max_by(|&a, &b| (angle[a] - angle[a - 1]).total_cmp(&(angle[b] - angle[b - 1]))).unwrap();
+        let width = angle[gap] - angle[gap - 1];
+        if width < 0.3 {
+            return out;
+        }
+        let pad = 0.1 * width;
+        let turn = [angle[gap] - pad, angle[gap - 1] + 2.0 * PI + pad];
+        out.pitch = wide(local.iter().fold(none, |r, q| {
+            let a = (q[1].atan2(q[0]) - turn[0]).rem_euclid(2.0 * PI);
+            grow(r, q[2] - a / s.s[0])
+        }));
+        out.turn = Some(turn);
+        out
+    }
+}
+
+/// Line (radius, height) in which a helical surface cuts the half plane at the
+/// angle `turn[0]`, repeated over the heights `pitch`.
+///
+/// A narrow strip of a thread would cross the seam of the closed cross section
+/// once per turn; along this line it does not.
+fn meridian(s: &Surface, turn: [f64; 2], pitch: [f64; 2]) -> Option<Spline<2>> {
+    const PARTS: usize = 4;
+    let p = s.profile.as_ref()?;
+    let w = s.s[0];
+    let mut nodes: Vec<Node<2>> = Vec::new();
+    let mut phi = 0.0;
+    for i in 0..p.nodes.len() - 1 {
+        for k in 0..=PARTS {
+            if k == 0 && i > 0 {
+                continue;
+            }
+            let f = k as f64 / PARTS as f64;
+            let h = p.nodes[i + 1].u - p.nodes[i].u;
+            let (q, d) = (p.point(i, f), p.slope(i, f).map(|d| d / h));
+            let r = q[0].hypot(q[1]);
+            if r < 1e-9 {
+                return None;
+            }
+            let a = q[1].atan2(q[0]);
+            phi = if nodes.is_empty() { a } else { phi + (a - phi + PI).rem_euclid(2.0 * PI) - PI };
+            nodes.push(Node {
+                p: [r, (turn[0] - phi) / w],
+                t: [(q[0] * d[0] + q[1] * d[1]) / r, -(q[0] * d[1] - q[1] * d[0]) / (r * r * w)],
+                u: p.nodes[i].u + f * h,
+            });
+        }
+    }
+    let (first, last) = (nodes[0], nodes[nodes.len() - 1]);
+    let (rise, du) = (last.p[1] - first.p[1], last.u - first.u);
+    // the section has to run around the axis once
+    if ((rise * w).abs() - 2.0 * PI).abs() > 1e-3 {
+        return None;
+    }
+    let low = nodes.iter().map(|n| n.p[1]).fold(f64::INFINITY, f64::min);
+    let high = nodes.iter().map(|n| n.p[1]).fold(f64::NEG_INFINITY, f64::max);
+    let from = ((pitch[0] - high) / rise.abs()).floor() as i64;
+    let to = ((pitch[1] - low) / rise.abs()).ceil() as i64;
+    let mut out: Vec<Node<2>> = Vec::new();
+    for j in 0..=(to - from) {
+        let turns = if rise > 0.0 { from + j } else { to - j } as f64;
+        let turns = turns * rise.signum();
+        for n in &nodes[usize::from(j > 0)..] {
+            out.push(Node { p: [n.p[0], n.p[1] + turns * rise], t: n.t, u: n.u + j as f64 * du });
+        }
+    }
+    // cut what lies beyond the face on both ends
+    let beyond = |n: &Node<2>| n.p[1] < pitch[0] || n.p[1] > pitch[1];
+    let a = out.iter().position(|n| !beyond(n))?.saturating_sub(1);
+    let b = (out.iter().rposition(|n| !beyond(n))? + 1).min(out.len() - 1);
+    Some(Spline { nodes: out[a..=b].to_vec(), closed: false })
+}
+
+/// Returns the complete STEP file.  `spans` holds the extent of every
 /// surface, `time` the ISO time stamp for the header.
 pub fn write(
     brep: &Brep,
@@ -376,7 +498,7 @@ pub fn write(
     extra: &[Extra],
     tol: f64,
     name: &str,
-    spans: &[[f64; 2]],
+    spans: &[Span],
     time: &str,
 ) -> String {
     let mut w = Writer { lines: Vec::new(), known: HashMap::new(), tol };
@@ -427,7 +549,7 @@ pub fn write(
                 w.unique(format!("{kind}('',#{l},.T.)"))
             })
             .collect();
-        let g = w.surface(s, spans[f.surface]);
+        let g = w.surface(s, &spans[f.surface]);
         let id =
             w.unique(format!("ADVANCED_FACE({},{},#{g},{})", text(&describe(s)), refs(fb), flag(s.sign > 0.0)));
         let k = *shell_of.entry(f.body).or_insert_with(|| {

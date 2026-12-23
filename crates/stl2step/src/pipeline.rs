@@ -175,15 +175,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
             s.field = Some(std::sync::Arc::new(f));
         }
     }
-    let spans: Vec<[f64; 2]> = surf
-        .iter()
-        .zip(&points)
-        .map(|(s, p)| {
-            let [a, b] = range(p, s.c, s.z);
-            let pad = 0.02 * (b - a) + 5.0 * tol;
-            [a - pad, b + pad]
-        })
-        .collect();
+    let spans: Vec<step::Span> = surf.iter().zip(&points).map(|(s, p)| step::Span::new(s, p, tol)).collect();
     let step = step::write(&brep, &surf, &m, &extra, tol, name, &spans, &opt.time);
     lap("step");
 

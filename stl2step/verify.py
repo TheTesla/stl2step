@@ -9,6 +9,7 @@ distance of points in both directions:
 """
 
 import math
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -84,13 +85,14 @@ def _to_face(shape):
     return (TopoDS.Face_s if hasattr(TopoDS, "Face_s") else TopoDS.Face)(shape)
 
 
-def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
+def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patience=30.0):
     """Compare a STEP file with the welded :class:`stl2step.mesh.Mesh`.
 
     Default limits: STL vertices must be within a small multiple of
     ``tolerance`` of the STEP faces.  Between the vertices the mesh is flat
     while the STEP surface is curved; this chord height is estimated from the
-    dihedral angles and allowed for in the other limits.
+    dihedral angles and allowed for in the other limits.  ``patience`` limits
+    the seconds spent on each exact distance search.
     """
     from OCP.BRep import BRep_Builder, BRep_Tool
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
@@ -105,6 +107,8 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
     from OCP.TopoDS import TopoDS_Compound, TopoDS_Face
 
     shape = read_step(step_path)
+    # before the tessellation, which changes the shape
+    valid = BRepCheck_Analyzer(shape).IsValid()
     faces = list(_explore(shape, TopAbs_FACE))
     only = TopoDS_Compound()
     bld = BRep_Builder()
@@ -116,6 +120,7 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
     # A fine tessellation is the reference.  The analytic integration and the
     # extremum search of OpenCASCADE are more precise, but both fail silently
     # on some spline surfaces, so they only count where the two agree.
+    # Coarser angles than 0.1 make it lose parts of narrow spline faces.
     fine = max(3e-5 * mesh.size, 0.2 * tolerance)
     BRepMesh_IncrementalMesh(shape, fine, False, 0.1, True)
 
@@ -161,12 +166,14 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
             return math.inf
         # Both values are upper bounds of the true distance.  Only the maximum
         # matters, so the slow exact search begins with the worst point and
-        # ends as soon as the maximum is exact.
+        # ends as soon as the maximum is exact.  Out of time, the value stays an
+        # upper bound: the check may fail wrongly but never pass wrongly.
+        end = time.monotonic() + patience
         out = mesh_distance(pts, step_tri)
         exact = out <= tolerance
         for _ in range(len(out)):
             i = int(out.argmax())
-            if exact[i]:
+            if exact[i] or time.monotonic() > end:
                 break
             exact[i] = True
             d = BRepExtrema_DistShapeShape(
@@ -196,7 +203,7 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
         distance=lim.distance if lim.distance is not None else 3 * tolerance,
     )
     out = Verification(
-        BRepCheck_Analyzer(shape).IsValid(),
+        valid,
         len(solids),
         len(faces),
         vol,
