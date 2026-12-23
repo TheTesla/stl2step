@@ -14,6 +14,8 @@ use std::fmt::Write;
 pub enum Extra {
     Axis { label: String, a: V3, b: V3 },
     Point { label: String, p: V3 },
+    Curve { label: String, c: Spline<3> },
+    Circle { label: String, c: V3, z: V3, x: V3, r: f64 },
 }
 
 /// STEP real literal with 12 significant digits.
@@ -142,6 +144,15 @@ impl Writer {
             Curve::Conic { c, x, z, a, b, .. } => self.conic(*c, *x, *z, *a, *b),
             Curve::Spline(s) => self.spline(s),
         }
+    }
+
+    /// Named curve between two parameters.
+    fn trimmed(&mut self, label: &str, curve: usize, [a, b]: [f64; 2]) -> usize {
+        let (a, b) = (real(a), real(b));
+        self.unique(format!(
+            "TRIMMED_CURVE({},#{curve},(PARAMETER_VALUE({a})),(PARAMETER_VALUE({b})),.T.,.PARAMETER.)",
+            text(label)
+        ))
     }
 
     fn extrude(&mut self, curve: usize, z: V3) -> usize {
@@ -438,32 +449,8 @@ impl Span {
 /// A narrow strip of a thread would cross the seam of the closed cross section
 /// once per turn; along this line it does not.
 fn meridian(s: &Surface, turn: [f64; 2], pitch: [f64; 2]) -> Option<Spline<2>> {
-    const PARTS: usize = 4;
-    let p = s.profile.as_ref()?;
     let w = s.s[0];
-    let mut nodes: Vec<Node<2>> = Vec::new();
-    let mut phi = 0.0;
-    for i in 0..p.nodes.len() - 1 {
-        for k in 0..=PARTS {
-            if k == 0 && i > 0 {
-                continue;
-            }
-            let f = k as f64 / PARTS as f64;
-            let h = p.nodes[i + 1].u - p.nodes[i].u;
-            let (q, d) = (p.point(i, f), p.slope(i, f).map(|d| d / h));
-            let r = q[0].hypot(q[1]);
-            if r < 1e-9 {
-                return None;
-            }
-            let a = q[1].atan2(q[0]);
-            phi = if nodes.is_empty() { a } else { phi + (a - phi + PI).rem_euclid(2.0 * PI) - PI };
-            nodes.push(Node {
-                p: [r, (turn[0] - phi) / w],
-                t: [(q[0] * d[0] + q[1] * d[1]) / r, -(q[0] * d[1] - q[1] * d[0]) / (r * r * w)],
-                u: p.nodes[i].u + f * h,
-            });
-        }
-    }
+    let nodes = crate::pattern::meridian(s, turn[0])?.nodes;
     let (first, last) = (nodes[0], nodes[nodes.len() - 1]);
     let (rise, du) = (last.p[1] - first.p[1], last.u - first.u);
     // the section has to run around the axis once
@@ -635,6 +622,15 @@ pub fn write(
             .iter()
             .map(|e| match e {
                 Extra::Point { label, p } => w.unique(format!("CARTESIAN_POINT({},({}))", text(label), reals(&p.0))),
+                Extra::Curve { label, c } => {
+                    let (a, b) = (c.nodes[0].u, c.nodes[c.nodes.len() - 1].u);
+                    let g = w.spline(c);
+                    w.trimmed(label, g, [a, b])
+                }
+                Extra::Circle { label, c, z, x, r } => {
+                    let g = w.conic(*c, *x, *z, *r, *r);
+                    w.trimmed(label, g, [0.0, 2.0 * PI])
+                }
                 Extra::Axis { label, a, b } => {
                     let (l, pa, pb) = (w.line(*a, *b), w.point(*a), w.point(*b));
                     w.unique(format!(

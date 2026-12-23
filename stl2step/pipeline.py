@@ -81,6 +81,24 @@ class Surface:
 
 
 @dataclass
+class Pattern:
+    """Regular arrangement of surfaces.
+
+    ``kind`` is ``thread``, ``cyclic profile``, ``circular`` or ``linear``,
+    ``count`` the number of starts, teeth or elements, ``values`` holds named
+    measures and ``surfaces`` indices into ``Result.surfaces``.
+    """
+
+    kind: str
+    label: str
+    count: int
+    origin: list
+    axis: list
+    values: dict
+    surfaces: list
+
+
+@dataclass
 class Result:
     """STEP text, report and the segmented mesh.
 
@@ -92,6 +110,7 @@ class Result:
     mesh: Mesh
     region: np.ndarray
     surfaces: list
+    patterns: list = field(default_factory=list)
 
 
 def time_stamp():
@@ -124,7 +143,8 @@ def convert(triangles, options=None, name="part"):
         ints("body"),
     )
     surfaces = [Surface(**s) for s in r["surfaces"]]
-    return Result(r["step"], Report(**r["report"]), mesh, ints("region"), surfaces)
+    patterns = [Pattern(**p) for p in r["patterns"]]
+    return Result(r["step"], Report(**r["report"]), mesh, ints("region"), surfaces, patterns)
 
 
 def convert_file(src, dst=None, options=None):

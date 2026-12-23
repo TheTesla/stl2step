@@ -5,6 +5,7 @@ use crate::general::{cost, freeform, sweeps, FACET};
 use crate::linalg::V3;
 use crate::merge::{merge, Candidate};
 use crate::mesh::{Mesh, NONE};
+use crate::pattern::{self, Pattern};
 use crate::segment::{fit_patch, flatten, grow, has_evidence, segment, smooth_components, Facets, Params, Patch};
 use crate::step::{self, describe, Extra};
 use crate::surface::{Surface, *};
@@ -56,6 +57,8 @@ pub struct Report {
     pub max_deviation: f64,
     /// Seconds per stage.
     pub seconds: Vec<(&'static str, f64)>,
+    /// Threads, toothed profiles, circular and linear arrays.
+    pub patterns: Vec<Pattern>,
 }
 
 /// Everything the conversion produces.
@@ -177,7 +180,13 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
             seg.put(g);
         }
     };
-    let extra = if opt.construction { construction(&surf, &points, tol) } else { Vec::new() };
+    let (patterns, sketches) = pattern::find(&m, &surf, &groups, &points, tol);
+    let mut extra = Vec::new();
+    if opt.construction {
+        extra = construction(&surf, &points, tol);
+        extra.extend(sketches);
+    }
+    lap("patterns");
     // surfaces have to reach their contours, not only their mesh points
     let mut points = points;
     for f in &brep.faces {
@@ -228,6 +237,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         curves,
         max_deviation: surf.iter().zip(&points).map(|(s, p)| s.max_dist(p)).fold(0.0, f64::max),
         seconds,
+        patterns,
     };
     Ok(Output { step, report, mesh: m, region, surfaces: surf, brep })
 }

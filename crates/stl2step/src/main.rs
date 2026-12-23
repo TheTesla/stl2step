@@ -104,6 +104,7 @@ fn run() -> Result<bool, String> {
                     println!("             thereof {} single triangles", p.single_triangles);
                 }
                 println!("  contours:  {}", list(p.curves.iter().map(|(k, n)| format!("{n} {k}")).collect()));
+                p.patterns.iter().for_each(|x| println!("  pattern:   {}", x.label));
                 println!("  deviation: {:.2e} (tolerance {:.2e})", p.max_deviation, p.tolerance);
                 let t = p.seconds.iter().map(|(k, s)| format!("{k} {s:.2}")).collect::<Vec<_>>().join(", ");
                 println!("  seconds:   {:.2} ({t})", p.seconds.iter().map(|s| s.1).sum::<f64>());

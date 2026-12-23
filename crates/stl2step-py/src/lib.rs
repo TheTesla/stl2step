@@ -101,8 +101,25 @@ fn convert<'py>(
         })
         .collect::<PyResult<Vec<_>>>()?;
 
+    let patterns = p
+        .patterns
+        .iter()
+        .map(|x| {
+            let d = PyDict::new(py);
+            d.set_item("kind", x.kind)?;
+            d.set_item("label", &x.label)?;
+            d.set_item("count", x.count)?;
+            d.set_item("origin", x.c.0)?;
+            d.set_item("axis", x.z.0)?;
+            d.set_item("values", dict(x.values.clone(), false)?)?;
+            d.set_item("surfaces", x.surfaces.clone())?;
+            Ok(d)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+
     let m = &r.mesh;
     let out = PyDict::new(py);
+    out.set_item("patterns", patterns)?;
     out.set_item("step", &r.step)?;
     out.set_item("report", report)?;
     out.set_item("surfaces", surfaces)?;

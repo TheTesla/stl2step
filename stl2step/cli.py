@@ -55,13 +55,15 @@ def parser():
     return p
 
 
-def print_report(rep):
+def print_report(rep, patterns=()):
     """Human readable summary."""
     print(f"  triangles:          {rep.triangles:9d}  ({'closed' if rep.closed else 'open'} mesh)")
     for name, n in sorted(rep.surfaces.items(), key=lambda x: pipeline.KINDS.index(x[0])):
         print(f"  {name + ':':19s} {n:9d}")
     if rep.single_triangles:
         print(f"  thereof unrecognised single triangles: {rep.single_triangles}")
+    for p in patterns:
+        print(f"  pattern: {p.label}")
     curves = ", ".join(f"{n} {k}{'s' if n != 1 else ''}" for k, n in rep.curves.items())
     print(f"  contours:           {curves or 'none'}")
     print(f"  largest deviation:  {rep.max_deviation:9.2g}  (tolerance {rep.tolerance:.2g})")
@@ -96,7 +98,7 @@ def main(argv=None):
             continue
         if not args.quiet:
             print(f"{src} -> {dst}")
-            print_report(result.report)
+            print_report(result.report, result.patterns)
         if args.verify and not _verify(dst, result, args):
             status = 2
     return status

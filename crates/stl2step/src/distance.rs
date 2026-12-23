@@ -69,36 +69,59 @@ fn build(tri: &[[V3; 3]], ids: &mut [usize], from: usize, out: &mut Vec<Node>) -
 
 /// Distance of every point to the nearest triangle.
 pub fn to_triangles(points: &[V3], tri: &[[V3; 3]]) -> Vec<f64> {
-    if tri.is_empty() {
-        return vec![f64::INFINITY; points.len()];
+    Tree::new(tri).within(points, f64::INFINITY)
+}
+
+/// Search tree for repeated distance queries.
+pub struct Tree<'a> {
+    tri: &'a [[V3; 3]],
+    ids: Vec<usize>,
+    nodes: Vec<Node>,
+}
+
+impl<'a> Tree<'a> {
+    pub fn new(tri: &'a [[V3; 3]]) -> Self {
+        let mut ids: Vec<usize> = (0..tri.len()).collect();
+        let mut nodes = Vec::new();
+        if !tri.is_empty() {
+            build(tri, &mut ids, 0, &mut nodes);
+        }
+        Tree { tri, ids, nodes }
     }
-    let mut ids: Vec<usize> = (0..tri.len()).collect();
-    let mut nodes = Vec::new();
-    build(tri, &mut ids, 0, &mut nodes);
-    let gap = |n: &Node, p: V3| (0..3).map(|k| (n.lo[k] - p[k]).max(p[k] - n.hi[k]).max(0.0).powi(2)).sum::<f64>();
-    points
-        .par_iter()
-        .map(|&p| {
-            let mut best = f64::INFINITY;
-            let mut todo = vec![(gap(&nodes[0], p), 0)];
-            while let Some((d, i)) = todo.pop() {
-                if d >= best {
-                    continue;
-                }
-                let n = &nodes[i];
-                if let Some(kids) = n.kids {
-                    let mut k = kids.map(|k| (gap(&nodes[k], p), k));
-                    if k[0].0 < k[1].0 {
-                        k.swap(0, 1); // nearest last, it is visited first
+
+    /// Distances of points; those larger than `cap` are given as `cap`.
+    pub fn within(&self, points: &[V3], cap: f64) -> Vec<f64> {
+        let Tree { tri, ids, nodes } = self;
+        if tri.is_empty() {
+            return vec![cap; points.len()];
+        }
+        let gap = |n: &Node, p: V3| (0..3).map(|k| (n.lo[k] - p[k]).max(p[k] - n.hi[k]).max(0.0).powi(2)).sum::<f64>();
+        points
+            .par_iter()
+            .with_min_len(64)
+            .map_with(Vec::new(), |todo, &p| {
+                let mut best = cap * cap;
+                todo.clear();
+                todo.push((gap(&nodes[0], p), 0));
+                while let Some((d, i)) = todo.pop() {
+                    if d >= best {
+                        continue;
                     }
-                    todo.extend(k);
-                } else {
-                    best = ids[n.from..n.to].iter().fold(best, |b, &t| b.min(triangle(p, tri[t])));
+                    let n = &nodes[i];
+                    if let Some(kids) = n.kids {
+                        let mut k = kids.map(|k| (gap(&nodes[k], p), k));
+                        if k[0].0 < k[1].0 {
+                            k.swap(0, 1); // nearest last, it is visited first
+                        }
+                        todo.extend(k);
+                    } else {
+                        best = ids[n.from..n.to].iter().fold(best, |b, &t| b.min(triangle(p, tri[t])));
+                    }
                 }
-            }
-            best.sqrt()
-        })
-        .collect()
+                best.sqrt()
+            })
+            .collect()
+    }
 }
 
 /// Is a point enclosed by the closed, consistently oriented triangles?
