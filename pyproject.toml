@@ -2,30 +2,42 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-[tool.poetry]
+[project]
 name = "stl2step"
-version = "0.0.0+devel"
-description = "Non-trivial conversion of STL files into STEP files."
-authors = ["Stefan Helmert <stefan@entroserv.de>"]
-license = "AGPLv3"
+description = "Reverse engineering of STL meshes into compact, meaningful STEP files"
+authors = [{ name = "Stefan Helmert", email = "stefan@entroserv.de" }]
+license = { text = "AGPL-3.0-or-later" }
 readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.23"]
+dynamic = ["version"]
 
-[tool.poetry.dependencies]
-python = "^3.9"
-numpy = "^1.23.5"
-numpy-stl = "^3.1.1"
-cadquery = "^2.4.0"
+[project.optional-dependencies]
+verify = ["cadquery-ocp>=7.7"]
+test = ["pytest>=7"]
+dev = ["pytest>=7", "ruff>=0.5", "maturin>=1.5,<2", "reuse>=5"]
 
-[tool.poetry.group.dev.dependencies]
-pylint = "^3.2.6"
-black = "^24.4.2"
-isort = "^5.13.2"
-pytest = "^8.3.2"
-reuse = "^5.0.2"
+[project.scripts]
+stl2step = "stl2step.cli:main"
 
-[tool.isort]
-line_length = 79
+[project.urls]
+Repository = "https://github.com/TheTesla/stl2step"
 
 [build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+manifest-path = "crates/stl2step-py/Cargo.toml"
+module-name = "stl2step._core"
+strip = true
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["experiments", "setup.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -4,6 +4,7 @@
 
 pub mod brep;
 pub mod curve;
+pub mod distance;
 pub mod general;
 pub mod linalg;
 pub mod merge;

@@ -1,6 +1,15 @@
 [package]
-name="stl2step-py"
-version.workspace=true
-edition.workspace=true
+name = "stl2step-py"
+description = "Python bindings of stl2step"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
 [lib]
-path="src/lib.rs"
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+stl2step = { path = "../stl2step" }
+pyo3 = { version = "0.27", features = ["abi3-py39", "extension-module"] }

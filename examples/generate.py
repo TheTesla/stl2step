@@ -117,9 +117,7 @@ def ends(e):
     """Start, middle and end point of an edge."""
     c = BRepAdaptor_Curve(e)
     a, b = c.FirstParameter(), c.LastParameter()
-    return [
-        (p.X(), p.Y(), p.Z()) for p in (c.Value(a), c.Value(0.5 * (a + b)), c.Value(b))
-    ]
+    return [(p.X(), p.Y(), p.Z()) for p in (c.Value(a), c.Value(0.5 * (a + b)), c.Value(b))]
 
 
 def fillet(shape, r, select=lambda pts: True):
@@ -274,9 +272,13 @@ def bearing_block():
     b = fuse(b, box(40, 30, 30, (-20, -15, 0)))
     b = cut(b, cyl(12, 40, (0, 20, 30), (0, -1, 0)), cyl(15, 6, (0, 15.0, 30), (0, -1, 0)))
     for x in (-31, 31):
-        b = cut(b, cyl(3.5, 20, (x, -4, -5)), cyl(3.5, 20, (x, 4, -5)), box(7, 8, 20, (x - 3.5, -4, -5)))
+        b = cut(
+            b, cyl(3.5, 20, (x, -4, -5)), cyl(3.5, 20, (x, 4, -5)), box(7, 8, 20, (x - 3.5, -4, -5))
+        )
     b = cut(b, cyl(2, 30, (0, 0, 35)))
-    return fillet(b, 3, lambda p: all(abs(q[2] - 10) < 1e-6 and abs(abs(q[0]) - 20) < 1e-6 for q in p))
+    return fillet(
+        b, 3, lambda p: all(abs(q[2] - 10) < 1e-6 and abs(abs(q[0]) - 20) < 1e-6 for q in p)
+    )
 
 
 def cross_drilled_ball():
@@ -291,7 +293,9 @@ def vase():
     """Turned free-form profile: general surface of revolution."""
     pts = [(10, 0, 0), (16, 0, 10), (14, 0, 22), (7, 0, 34), (8, 0, 42), (11, 0, 48)]
     f = face(
-        segment((0, 0, 0), pts[0]), spline(pts), segment(pts[-1], (0, 0, 48)),
+        segment((0, 0, 0), pts[0]),
+        spline(pts),
+        segment(pts[-1], (0, 0, 48)),
         segment((0, 0, 48), (0, 0, 0)),
     )
     return BRepPrimAPI_MakeRevol(f, gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1))).Shape()
@@ -337,14 +341,30 @@ def bottle_knob():
 
 
 EXAMPLES = [
-    slanted_cylinder, ellipsoid, torus_ring, elliptic_plate, countersunk_plate,
-    half_ball_pin, hollow_sphere, two_bodies, rounded_box, pipe_tee, flange, dice,
-    bearing_block, cross_drilled_ball, vase, cam, manifold_block, bottle_knob,
+    slanted_cylinder,
+    ellipsoid,
+    torus_ring,
+    elliptic_plate,
+    countersunk_plate,
+    half_ball_pin,
+    hollow_sphere,
+    two_bodies,
+    rounded_box,
+    pipe_tee,
+    flange,
+    dice,
+    bearing_block,
+    cross_drilled_ball,
+    vase,
+    cam,
+    manifold_block,
+    bottle_knob,
 ]
 
 
 def exact(shape):
     """Volume, area and number of faces of the CAD model."""
+
     def measure(function, *flags):
         a, b = GProp_GProps(), GProp_GProps()
         function(shape, a, 1e-7)

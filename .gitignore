@@ -120,4 +120,5 @@ travis.log
 /examples/step/
 /tests/resources/*.step
 *.FCBak
+/benchmarks/results/step/
 .ipynb_checkpoints/

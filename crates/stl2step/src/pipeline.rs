@@ -106,6 +106,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     let (special, planes) = segment(&m, &fac, &p);
     lap("special surfaces");
     let mut seg = Segmentation::new(&m, special, planes);
+    seg.join_planes(&m, &p);
     seg.sweep(&m, &fac, &p);
     lap("swept surfaces");
     if let Some(t) = user.or_else(|| seg.automatic(&m, &fac, &p)).filter(|&t| t > 12.0 * noise) {
@@ -228,6 +229,46 @@ impl Segmentation {
         s
     }
 
+    /// Joins neighbouring certain planes that rounding has separated.
+    fn join_planes(&mut self, m: &Mesh, p: &Params) {
+        for _ in 0..4 {
+            let mut pairs: Vec<(u32, u32)> = Vec::new();
+            for i in 0..m.t.len() {
+                for j in m.adj[i] {
+                    let (a, b) = (self.region[i], if j == NONE { NONE } else { self.region[j as usize] });
+                    let plane = |r: u32| r != NONE && self.surf[r as usize].kind == Plane;
+                    let sure = a != b && plane(a) && plane(b) && (self.fixed[a as usize] || self.fixed[b as usize]);
+                    if a < b && sure && m.normal[i].dot(m.normal[j as usize]) > 0.99 {
+                        pairs.push((a, b));
+                    }
+                }
+            }
+            pairs.sort_unstable();
+            pairs.dedup();
+            let mut used = std::collections::HashSet::new();
+            let mut changed = false;
+            for (a, b) in pairs {
+                if used.contains(&a) || used.contains(&b) {
+                    continue;
+                }
+                let tris: Vec<u32> = (0..m.t.len() as u32).filter(|&i| [a, b].contains(&self.region[i as usize])).collect();
+                let pts = m.points(&tris);
+                let mut s = crate::surface::plane(&pts);
+                if s.max_dist(&pts) <= 0.4 * p.tol {
+                    s.sign = (s.z.dot(m.normal[tris[0] as usize])).signum();
+                    self.surf[a as usize] = s;
+                    self.fixed[a as usize] = true;
+                    tris.iter().for_each(|&i| self.region[i as usize] = a);
+                    used.extend([a, b]);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     fn put(&mut self, g: Patch) {
         g.1.iter().for_each(|&i| self.region[i as usize] = self.surf.len() as u32);
         self.surf.push(g.0);
@@ -333,6 +374,9 @@ impl Segmentation {
     /// Special patches that end in the middle of an unrecognised smooth area
     /// are accidental, unless they are large.
     fn dissolve(&mut self, m: &Mesh, fac: &Facets, p: &Params) {
+        if p.enabled[..Extrusion as usize].contains(&false) {
+            return; // the neighbour may just be of an unwanted kind
+        }
         let mut rough = vec![false; m.t.len()];
         for c in smooth_components(m, &self.free(), p.max_angle) {
             if fac.count(&c) >= 4 {

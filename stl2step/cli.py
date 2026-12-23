@@ -4,8 +4,7 @@ import argparse
 import os
 import sys
 
-from stl2step import geometry, pipeline
-from stl2step._version import __version__
+from stl2step import __version__, pipeline
 
 
 def parser():
@@ -18,24 +17,34 @@ def parser():
     p.add_argument("input", nargs="+", help="STL file(s), binary or ASCII")
     p.add_argument("-o", "--output", help="output file (single input) or directory")
     p.add_argument(
-        "-t", "--tolerance", type=float, metavar="MM",
+        "-t",
+        "--tolerance",
+        type=float,
+        metavar="MM",
         help="largest accepted deviation; larger values give fewer, cleaner surfaces "
         "(default: only the rounding noise of the file)",
     )
     p.add_argument(
-        "-a", "--max-angle", type=float, default=31.0, metavar="DEG",
+        "-a",
+        "--max-angle",
+        type=float,
+        default=31.0,
+        metavar="DEG",
         help="largest angle between facets of one smooth surface (default: 31)",
     )
     p.add_argument(
-        "--only", metavar="KINDS",
-        help="comma separated surface kinds to use: " + ", ".join(geometry.KIND_NAMES),
+        "--only",
+        metavar="KINDS",
+        help="comma separated surface kinds to use: " + ", ".join(pipeline.KINDS),
     )
     p.add_argument(
-        "--no-construction", action="store_true",
+        "--no-construction",
+        action="store_true",
         help="do not write axes and centre points",
     )
     p.add_argument(
-        "--verify", action="store_true",
+        "--verify",
+        action="store_true",
         help="read the STEP file back with OpenCASCADE and compare it with the mesh",
     )
     p.add_argument("--max-volume-error", type=float, metavar="PERCENT", help="limit for --verify")
@@ -49,7 +58,7 @@ def parser():
 def print_report(rep):
     """Human readable summary."""
     print(f"  triangles:          {rep.triangles:9d}  ({'closed' if rep.closed else 'open'} mesh)")
-    for name, n in sorted(rep.surfaces.items(), key=lambda x: geometry.KIND_NAMES.index(x[0])):
+    for name, n in sorted(rep.surfaces.items(), key=lambda x: pipeline.KINDS.index(x[0])):
         print(f"  {name + ':':19s} {n:9d}")
     if rep.single_triangles:
         print(f"  thereof unrecognised single triangles: {rep.single_triangles}")
@@ -63,7 +72,7 @@ def main(argv=None):
     """Entry point; returns the exit code."""
     par = parser()
     args = par.parse_args(argv)
-    kinds = geometry.KIND_NAMES
+    kinds = pipeline.KINDS
     if args.only:
         kinds = tuple(k.strip() for k in args.only.split(","))
     try:

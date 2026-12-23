@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from stl2step._accel import njit
+from stl2step import _core
 
 
 @dataclass
@@ -48,69 +48,10 @@ class Verification:
         return not self.problems
 
 
-@njit
-def _closest(p, a, b, c):
-    """Squared distance of point p to triangle abc."""
-    ab, ac, ap = b - a, c - a, p - a
-    d1, d2 = (ab * ap).sum(), (ac * ap).sum()
-    if d1 <= 0 and d2 <= 0:
-        return (ap * ap).sum()
-    bp = p - b
-    d3, d4 = (ab * bp).sum(), (ac * bp).sum()
-    if d3 >= 0 and d4 <= d3:
-        return (bp * bp).sum()
-    vc = d1 * d4 - d3 * d2
-    if vc <= 0 and d1 >= 0 and d3 <= 0:
-        q = ap - ab * (d1 / (d1 - d3))
-        return (q * q).sum()
-    cp = p - c
-    d5, d6 = (ab * cp).sum(), (ac * cp).sum()
-    if d6 >= 0 and d5 <= d6:
-        return (cp * cp).sum()
-    vb = d5 * d2 - d1 * d6
-    if vb <= 0 and d2 >= 0 and d6 <= 0:
-        q = ap - ac * (d2 / (d2 - d6))
-        return (q * q).sum()
-    va = d3 * d6 - d5 * d4
-    if va <= 0 and d4 - d3 >= 0 and d5 - d6 >= 0:
-        q = bp - (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))
-        return (q * q).sum()
-    s = 1.0 / (va + vb + vc)
-    q = ap - ab * (vb * s) - ac * (vc * s)
-    return (q * q).sum()
-
-
-@njit
 def mesh_distance(points, tri):
-    """Distance of every point to the triangles (bounding sphere pruning)."""
-    n = len(tri)
-    cen = np.empty((n, 3))
-    rad = np.empty(n)
-    for i in range(n):
-        for k in range(3):
-            cen[i, k] = (tri[i, 0, k] + tri[i, 1, k] + tri[i, 2, k]) / 3
-        rad[i] = 0.0
-        for q in range(3):
-            d = 0.0
-            for k in range(3):
-                d += (tri[i, q, k] - cen[i, k]) ** 2
-            rad[i] = max(rad[i], math.sqrt(d))
-    out = np.empty(len(points))
-    dist = np.empty(n)
-    for j in range(len(points)):
-        p = points[j]
-        best = np.inf
-        for i in range(n):
-            d = 0.0
-            for k in range(3):
-                d += (p[k] - cen[i, k]) ** 2
-            dist[i] = math.sqrt(d)
-            best = min(best, dist[i])
-        for i in range(n):
-            if dist[i] - rad[i] < best:
-                best = min(best, math.sqrt(_closest(p, tri[i, 0], tri[i, 1], tri[i, 2])))
-        out[j] = best
-    return out
+    """Distance of every point (n, 3) to the nearest triangle (m, 3, 3)."""
+    p, t = (np.ascontiguousarray(a, dtype=np.float64).tobytes() for a in (points, tri))
+    return np.frombuffer(_core.distance(p, t)).copy()
 
 
 def read_step(path):
@@ -119,9 +60,7 @@ def read_step(path):
         from OCP.IFSelect import IFSelect_RetDone
         from OCP.STEPControl import STEPControl_Reader
     except ImportError as e:
-        raise RuntimeError(
-            "verification needs OpenCASCADE: pip install stl2step[verify]"
-        ) from e
+        raise RuntimeError("verification needs OpenCASCADE: pip install stl2step[verify]") from e
     r = STEPControl_Reader()
     if r.ReadFile(str(path)) != IFSelect_RetDone:
         raise RuntimeError(f"{path}: OpenCASCADE cannot read the file")
@@ -220,9 +159,16 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
         pts = sample(pts)
         if not len(step_tri):
             return math.inf
-        # both values are upper bounds of the true distance
+        # Both values are upper bounds of the true distance.  Only the maximum
+        # matters, so the slow exact search begins with the worst point and
+        # ends as soon as the maximum is exact.
         out = mesh_distance(pts, step_tri)
-        for i in np.flatnonzero(out > tolerance):
+        exact = out <= tolerance
+        for _ in range(len(out)):
+            i = int(out.argmax())
+            if exact[i]:
+                break
+            exact[i] = True
             d = BRepExtrema_DistShapeShape(
                 BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, pts[i]))).Vertex(), only
             )
@@ -230,23 +176,37 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
                 out[i] = min(out[i], d.Value())
         return float(out.max())
 
-    tri = mesh.v[mesh.t]
+    tri = mesh.triangles
     d_vert = dist(mesh.v[np.unique(mesh.t)])
     d_cen = dist(tri.mean(axis=1))
     pts = sample(nodes)
     back = float(mesh_distance(pts, tri).max()) if len(pts) else math.inf
 
-    sag = chord_height(mesh)
+    gaps = chord_heights(mesh)
+    sag = float(gaps.max(initial=0.0))
+    tri_area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+    chords = float((gaps * tri_area).sum())
     lim = limits or Limits()
     mv, ma = abs(mesh.volume()), mesh.area()
     lim = Limits(
-        volume=lim.volume if lim.volume is not None else ma * (sag + 2 * tolerance) + 1e-6 * mv,
+        volume=lim.volume
+        if lim.volume is not None
+        else 1.5 * chords + 2 * ma * tolerance + 1e-6 * mv,
         area=lim.area if lim.area is not None else ma * (0.02 + 20 * tolerance / mesh.size),
         distance=lim.distance if lim.distance is not None else 3 * tolerance,
     )
     out = Verification(
-        BRepCheck_Analyzer(shape).IsValid(), len(solids), len(faces), vol, area,
-        mesh.volume(), ma, d_vert, d_cen, back, lim,
+        BRepCheck_Analyzer(shape).IsValid(),
+        len(solids),
+        len(faces),
+        vol,
+        area,
+        mesh.volume(),
+        ma,
+        d_vert,
+        d_cen,
+        back,
+        lim,
     )
     p = out.problems
     if not out.valid:
@@ -267,23 +227,22 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0):
     return out
 
 
-def chord_height(mesh, max_angle=math.radians(32)):
-    """Estimated largest gap between the flat facets and the true surface.
+def chord_heights(mesh, max_angle=0.56):
+    """Estimated gap between every flat facet and the true surface.
 
     A chord of length l between tangents turning by a has the height l a / 8.
     """
-    tri = mesh.v[mesh.t]
+    tri = mesh.triangles
     n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     n /= np.linalg.norm(n, axis=1)[:, None]
     i, k = np.nonzero(mesh.adj >= 0)
-    j = mesh.adj[i, k]
-    ang = np.arccos(np.clip((n[i] * n[j]).sum(axis=1), -1, 1))
+    ang = np.arccos(np.clip((n[i] * n[mesh.adj[i, k]]).sum(axis=1), -1, 1))
     smooth = (ang < max_angle) & (ang > 1e-4)
-    if not smooth.any():
-        return 0.0
     i, k, ang = i[smooth], k[smooth], ang[smooth]
     # width of the triangle across the common edge
     e = tri[i, (k + 1) % 3] - tri[i, k]
     w = np.linalg.norm(np.cross(e, tri[i, (k + 2) % 3] - tri[i, k]), axis=1)
     w /= np.linalg.norm(e, axis=1)
-    return float((w * ang).max() / 8)
+    out = np.zeros(len(tri))
+    np.maximum.at(out, i, w * ang / 8)
+    return out
