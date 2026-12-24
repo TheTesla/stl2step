@@ -257,6 +257,9 @@ einfachere Kurve zu werden.
 **Reparatur.** Konturen einer Fläche dürfen sich nicht kreuzen und ihre Fläche
 nicht um mehr als 8 t verlassen. Andernfalls werden sie mit weniger Freiheit neu
 gebaut: ohne Glättung, dann als Polygonzug auf dem Schnitt, dann als Netzkanten.
+Die Prüfung tastet jede Kurve zu ihren Enden hin feiner ab (der letzte Schritt
+wird sechsmal halbiert), denn zwei unabhängig angenäherte Kurven kreuzen sich gern
+ein zweites Mal direkt neben einer spitzen Ecke.
 Dasselbe geschieht, wo eine Kontur auf sich selbst zurückläuft; eine Ecke, die auf
 fast tangentialen Flächen weggerutscht ist, kehrt zuerst an ihren Platz im Netz
 zurück.
@@ -328,7 +331,8 @@ Abständen bilden eine Reihe. Die STEP-Datei erhält den Teilkreis oder die Lini
   um die Achse eine Lücke von 0,3 rad, etwa bei einem abgeflachten Gewinde, dann
   durch axiale Skizze × Winkel. Ihre Kontur würde sonst einmal je Umdrehung die
   Naht des geschlossenen Querschnitts kreuzen.
-* Die Nähte von Rotationsflächen werden in Lücken der Fläche gedreht.
+* Die Nähte von Rotationsflächen werden in Lücken der Fläche gedreht. Liegt ein Pol
+  einer Kugel am Rand der Fläche, bekommt die Kugel eine andere Achse.
 * Konstruktionsgeometrie: Achsen, Mittelpunkte, Skizzen, Teilkreise und Reihen
   als benanntes `GEOMETRIC_CURVE_SET`.
 

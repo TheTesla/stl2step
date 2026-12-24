@@ -245,6 +245,9 @@ There it may move sideways by up to 0.6 edge lengths to become a simpler curve.
 **Repair.** Contours of one face must not cross, and must not leave their
 surface by more than 8 t. Those that do are built again with less freedom:
 without smoothing, then as polyline on the intersection, then as mesh edges.
+The test samples every curve more finely towards its ends (six halvings of the
+last step), because two independently fitted curves tend to cross once more right
+beside an acute corner.
 The same happens where a contour turns back onto itself; a corner that slid along
 nearly tangential surfaces first returns to its place in the mesh.
 At the end edges shorter than 3 t are contracted to a point, up to 6 t where
@@ -312,7 +315,8 @@ form a row. The STEP file gets the pitch circle or the line.
   0.3 rad around the axis, such as a thread with flats, it is described by
   axial sketch × angle instead. Its contour would otherwise cross the seam of
   the closed cross section once per turn.
-* The seams of rotational surfaces are turned into gaps of the face.
+* The seams of rotational surfaces are turned into gaps of the face. If a pole of
+  a sphere lies on the border of the face, the sphere gets another axis.
 * Construction geometry: axes, centres, sketches, pitch circles and rows, as a
   named `GEOMETRIC_CURVE_SET`.
 

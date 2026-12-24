@@ -451,8 +451,8 @@ impl Brep {
     }
 
     fn face_crossings(&self, f: &Face, s: &Surface) -> Vec<usize> {
-        // sampled contour: (edge, start, end)
-        let mut seg: Vec<(usize, V3, V3)> = Vec::new();
+        // sampled contour: (edge, start, end, distance of the start to the surface)
+        let mut seg: Vec<(usize, V3, V3, f64)> = Vec::new();
         for &(e, fwd) in f.loops.iter().flatten() {
             let c = &self.edges[e].curve;
             let n = match c {
@@ -460,8 +460,20 @@ impl Brep {
                 Curve::Conic { u0, u1, .. } => ((u1 - u0) / 0.15).ceil() as usize,
                 Curve::Spline(q) => 6 * q.nodes.len(),
             };
-            let at = |i: usize| c.at(if fwd { i } else { n - i } as f64 / n as f64);
-            seg.extend((0..n).map(|i| (e, at(i), at(i + 1))));
+            // Neighbouring curves are fitted independently.  At an acute corner
+            // they may cross once more right beside it, so the first and the
+            // last step are divided further towards the corner.
+            let mut at: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+            if !matches!(c, Curve::Line { .. }) {
+                for k in 1..=6 {
+                    let x = 0.5f64.powi(k) / n as f64;
+                    at.extend([x, 1.0 - x]);
+                }
+                at.sort_unstable_by(f64::total_cmp);
+                at.dedup();
+            }
+            let pts: Vec<V3> = at.iter().map(|&x| c.at(if fwd { x } else { 1.0 - x })).collect();
+            seg.extend(pts.windows(2).map(|w| (e, w[0], w[1], s.dist(w[0]).abs())));
         }
         if seg.len() < 3 {
             return Vec::new();
@@ -469,7 +481,7 @@ impl Brep {
         let cell = 1.5 * seg.iter().map(|s| (s.2 - s.1).norm()).sum::<f64>() / seg.len() as f64 + 1e-12;
         let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
         let mut out = Vec::new();
-        for (i, &(e, a, b)) in seg.iter().enumerate() {
+        for (i, &(e, a, b, off)) in seg.iter().enumerate() {
             let n = ((b - a).norm() / cell).ceil().max(1.0) as usize;
             let mut keys: Vec<[i64; 3]> = Vec::new();
             for k in 0..=n {
@@ -485,7 +497,7 @@ impl Brep {
             near.sort_unstable();
             near.dedup();
             for j in near {
-                let (g, c, d) = seg[j];
+                let (g, c, d, off2) = seg[j];
                 let tiny = 1e-6 * cell;
                 let joined = [a, b].iter().any(|&p| [c, d].iter().any(|&q| (p - q).norm() < tiny));
                 if joined {
@@ -495,7 +507,7 @@ impl Brep {
                 let mid = (a + b) * 0.5;
                 let nrm = s.eval(mid).1;
                 let reach = (b - a).norm() + (d - c).norm();
-                if ((c + d) * 0.5 - mid).norm() > reach || (c - a).dot(nrm).abs() > 0.5 * reach {
+                if ((c + d) * 0.5 - mid).norm() > reach || (c - a).dot(nrm).abs() > 0.5 * reach + off + off2 {
                     continue;
                 }
                 let side = |p: V3, q: V3, r: V3| (q - p).cross(r - p).dot(nrm);
@@ -960,6 +972,7 @@ impl<'a> Builder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spline::Spline;
 
     fn polygon(p: &[[f64; 2]]) -> Brep {
         let v: Vec<V3> = p.iter().map(|p| V3([p[0], p[1], 0.0])).collect();
@@ -981,6 +994,24 @@ mod tests {
         assert_eq!(found.iter().map(|x| x.0).collect::<Vec<_>>(), [2]);
         let b = polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]]);
         assert!(b.spikes(&b.faces[0], &s, 0.01).is_empty());
+    }
+
+    #[test]
+    fn crossing_beside_a_corner_is_found() {
+        let s = Surface::new(Plane, V3::ZERO, V3([0.0, 0.0, 1.0]));
+        // a flat arc over the first edge, which it leaves and meets again
+        // within the first of its steps
+        let face = |up: f64| {
+            let mut b = polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]]);
+            let pts = [[0.0, 0.0], [0.04, -0.002 * up], [0.2, 0.01], [2.0, 1.4], [4.0, 3.0]];
+            let pts: Vec<[f64; 3]> = pts.iter().map(|p| [p[0], p[1], 0.0]).collect();
+            b.edges[2] = Edge { ends: [0, 2], curve: Curve::Spline(Spline::interpolate(&pts, false)) };
+            b.faces[0].loops[0][2] = (2, false);
+            b
+        };
+        let b = face(1.0);
+        assert_eq!(b.crossings(std::slice::from_ref(&s)), [0, 2]);
+        assert!(face(-1.0).crossings(&[s]).is_empty());
     }
 
     #[test]

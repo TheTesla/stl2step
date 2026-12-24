@@ -82,6 +82,8 @@ def parts(args):
         listed = json.loads((HERE / "reference_set.json").read_text())["parts"]
         for name, part in listed.items():
             found = glob.glob(str(Path(args.reference) / part["glob"]))
+            # a converted STEP file may lie beside the mesh
+            found = [f for f in found if f.lower().endswith(".stl")]
             if found:
                 yield "reference", name, min(found, key=os.path.getsize)
             else:

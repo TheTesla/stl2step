@@ -915,6 +915,24 @@ fn clean(surf: &mut [Surface], points: &[Vec<V3>], groups: &[Vec<u32>], p: &Para
     }
 }
 
+/// Whether a pole of a sphere lies on the border of the patch: the points close
+/// to it leave out more than a third of the directions.
+fn pole_on_border(s: &Surface, pts: &[V3]) -> bool {
+    [1.0, -1.0].iter().any(|&side| {
+        let mut u: Vec<f64> = pts
+            .iter()
+            .map(|&p| s.local(p))
+            .filter(|q| q[2] * side > 0.0 && q[0].hypot(q[1]) < 0.2 * s.s[0])
+            .map(|q| q[1].atan2(q[0]))
+            .collect();
+        u.sort_by(f64::total_cmp);
+        let (Some(&a), Some(&b)) = (u.first(), u.last()) else {
+            return false;
+        };
+        u.windows(2).map(|w| w[1] - w[0]).fold(a + 2.0 * PI - b, f64::max) > 2.0 * PI / 3.0
+    })
+}
+
 /// Turns the local frame so that seam and poles stay outside of the patch;
 /// importers have trouble with contours crossing them.
 fn place_seam(s: &mut Surface, pts: &[V3]) {
@@ -937,6 +955,39 @@ fn place_seam(s: &mut Surface, pts: &[V3]) {
         }
         best
     };
+    // Parameters degenerate at a pole.  Inside of the patch that is harmless, on
+    // its contour kernels fail.  The axis of a sphere is free, so look for one
+    // whose poles are off the patch.
+    if s.kind == Sphere && pole_on_border(s, pts) {
+        let q = 0.5f64.sqrt();
+        let axes = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [q, q, 0.0],
+            [q, -q, 0.0],
+            [q, 0.0, q],
+            [q, 0.0, -q],
+            [0.0, q, q],
+            [0.0, q, -q],
+        ];
+        let with = |z: V3| {
+            let mut n = s.clone();
+            n.z = z;
+            n.x = z.perpendicular();
+            n.y = z.cross(n.x);
+            n
+        };
+        let clear = |n: &Surface| {
+            pts.iter().all(|&p| {
+                let q = n.local(p);
+                q[0].hypot(q[1]) > 0.2 * n.s[0]
+            }) && gap(n).1 > 0.5
+        };
+        if let Some(n) = axes.iter().map(|&z| with(V3(z))).find(clear) {
+            *s = n;
+        }
+    }
     match s.kind {
         Cylinder | Cone | Sphere | Torus => {
             let (u, w) = gap(s);
@@ -1108,5 +1159,33 @@ mod island_tests {
         seg.islands(&m, &Params { noise, tol: 0.01, loose: true, max_angle, enabled: [true; 11] });
         assert!(part(1).iter().all(|&i| seg.region[i as usize] == 0));
         assert!(part(2).iter().all(|&i| seg.region[i as usize] == 2));
+    }
+}
+
+#[cfg(test)]
+mod pole_tests {
+    use super::*;
+
+    fn patch(u: std::ops::Range<i32>, v: std::ops::Range<i32>) -> Vec<V3> {
+        let at = |u: i32, v: i32| {
+            let ((su, cu), (sv, cv)) = ((u as f64).to_radians().sin_cos(), (v as f64).to_radians().sin_cos());
+            V3([2.0 * cu * cv, 2.0 * su * cv, 2.0 * sv])
+        };
+        u.step_by(5).flat_map(|u| v.clone().step_by(5).map(move |v| at(u, v))).collect()
+    }
+
+    #[test]
+    fn poles_leave_the_border_but_not_the_middle_of_a_patch() {
+        let mut s = Surface::new(Sphere, V3::ZERO, V3([0.0, 0.0, 1.0]));
+        s.s[0] = 2.0;
+        // one eighth of a sphere has the pole as a corner
+        let (eighth, cap) = (patch(0..91, 0..91), patch(0..360, 40..91));
+        let mut t = s.clone();
+        place_seam(&mut t, &eighth);
+        assert!(!pole_on_border(&t, &eighth));
+        assert!(t.z.dot(s.z).abs() < 0.9);
+        let mut t = s.clone();
+        place_seam(&mut t, &cap);
+        assert_eq!(t.z, s.z);
     }
 }
