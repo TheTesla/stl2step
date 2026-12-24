@@ -210,7 +210,11 @@ Die Schritte in ihrer Reihenfolge:
 8. **Krümel.** Gebiete bis 6 Dreiecke gehen innerhalb 4 t an den Nachbarn mit dem
    längsten gemeinsamen Rand (12 t, wenn es nur einen gibt). Dreiecke mit zwei
    Nachbarn eines anderen Gebiets wechseln innerhalb t dorthin.
-9. **Freigeben.** Dreiecke, deren Rand sich nicht bis auf 8 t an ihre Fläche
+9. **Inseln.** Kleine Bereiche (1 %), die eine Fläche ab 2000 Dreiecken umschließt,
+   gehen in ihr auf, wenn sie innerhalb 6 t auf ihr liegen, auch exakt erkannte
+   Ebenen. Schmale Streifen entlang eines Profils sind zufällig eben, und ihre
+   Konturen berühren sich fast selbst.
+10. **Freigeben.** Dreiecke, deren Rand sich nicht bis auf 8 t an ihre Fläche
    schieben lässt, werden wieder Ebenen.
 
 Zum Schluss werden Achsen und Maße auf die kürzeste Dezimalzahl innerhalb des
@@ -253,6 +257,9 @@ einfachere Kurve zu werden.
 **Reparatur.** Konturen einer Fläche dürfen sich nicht kreuzen und ihre Fläche
 nicht um mehr als 8 t verlassen. Andernfalls werden sie mit weniger Freiheit neu
 gebaut: ohne Glättung, dann als Polygonzug auf dem Schnitt, dann als Netzkanten.
+Dasselbe geschieht, wo eine Kontur auf sich selbst zurückläuft; eine Ecke, die auf
+fast tangentialen Flächen weggerutscht ist, kehrt zuerst an ihren Platz im Netz
+zurück.
 Zum Schluss werden Kanten unter 3 t zu einem Punkt zusammengezogen, bis 6 t, wo
 die Kontur zurückklappt; CAD-Kerne sehen dort sonst eine Kreuzung. Kantenpaare,
 die innerhalb 3 t zu einer Spitze und zurück laufen, werden vereint.

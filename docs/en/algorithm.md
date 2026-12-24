@@ -199,7 +199,11 @@ The steps in their order:
 8. **Crumbs.** Regions of up to 6 triangles join the neighbour with the longest
    common border within 4 t (12 t if there is only one). Triangles with two
    neighbours of another region join it within t.
-9. **Release.** Triangles whose border cannot be moved to within 8 t of their
+9. **Islands.** Small areas (1 %) enclosed by a surface of 2000 triangles or more
+   join it if they lie within 6 t of it, even planes recognised exactly. Narrow
+   strips along a profile are flat by chance, and their contours nearly touch
+   themselves.
+10. **Release.** Triangles whose border cannot be moved to within 8 t of their
    surface become planes again.
 
 At the end axes and dimensions are rounded to the shortest decimal number within
@@ -241,6 +245,8 @@ There it may move sideways by up to 0.6 edge lengths to become a simpler curve.
 **Repair.** Contours of one face must not cross, and must not leave their
 surface by more than 8 t. Those that do are built again with less freedom:
 without smoothing, then as polyline on the intersection, then as mesh edges.
+The same happens where a contour turns back onto itself; a corner that slid along
+nearly tangential surfaces first returns to its place in the mesh.
 At the end edges shorter than 3 t are contracted to a point, up to 6 t where
 the contour folds back, because CAD kernels see a crossing there. Pairs of edges
 that run to a point and straight back within 3 t are joined.

@@ -16,6 +16,7 @@
     "screw_special": {"glob": "screw_special_wsc_1__*", "features": "special thread"},
     "valve_screw": {"glob": "valve_screw_knurl_1__*", "features": "valve seat, knurl, thread"},
     "screwbar": {"glob": "screwbarI_4_01_01_01__*", "features": "building block with threaded holes"},
-    "thin_screwbar": {"glob": "thin_screwbarA_4_02_03__*", "features": "thin bar with many threaded holes"}
+    "thin_screwbar": {"glob": "thin_screwbarA_4_02_03__*", "features": "thin bar with many threaded holes"},
+    "screwdriver": {"glob": "screwdriver4headless__*lsdhndl_90__*", "features": "lobed handle, extrusion with narrow flat strips"}
   }
 }

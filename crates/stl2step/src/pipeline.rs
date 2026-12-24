@@ -160,6 +160,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     let mut round = 0;
     let (region, mut surf, groups, points, brep) = loop {
         if p.loose {
+            seg.islands(&m, &p);
             seg.swallow(&m, &p);
         }
         let (region, mut surf) = connected(&m, seg.region.clone(), seg.surf.clone());
@@ -743,6 +744,40 @@ impl Segmentation {
         }
     }
 
+    /// Small areas inside of a large surface that practically lie on it join it,
+    /// even planes recognised exactly.
+    ///
+    /// Narrow strips along the profile of a sweep are flat within the rounding
+    /// noise by chance, but their contour nearly touches itself.
+    fn islands(&mut self, m: &Mesh, p: &Params) {
+        const LEAST: usize = 2000;
+        let size = self.sizes();
+        for a in (0..self.surf.len()).filter(|&a| size[a] >= LEAST) {
+            let r = a as u32;
+            let s = self.surf[a].clone();
+            let mut seen = vec![false; m.t.len()];
+            for i in 0..m.t.len() {
+                let border = self.region[i] != r && !seen[i] && m.adj[i].iter().any(|&j| j != NONE && self.region[j as usize] == r);
+                if !border {
+                    continue;
+                }
+                // everything else reachable without crossing the surface
+                let limit = size[a] / 100 + 1;
+                let c = m.flood(i as u32, limit, |_, j| self.region[j] != r);
+                c.iter().for_each(|&j| seen[j as usize] = true);
+                let inside = c.len() < limit && c.iter().all(|&j| !m.adj[j as usize].contains(&NONE));
+                let on = |j: u32| {
+                    let j = j as usize;
+                    s.max_dist(&m.tri(j)) <= 6.0 * p.tol
+                        && (m.height[j] < 12.0 * p.tol || s.sign * s.eval(m.centroid[j]).1.dot(m.normal[j]) > 0.8)
+                };
+                if inside && c.iter().all(|&j| on(j)) {
+                    c.iter().for_each(|&j| self.region[j as usize] = r);
+                }
+            }
+        }
+    }
+
     /// Surrounded crumbs of a few facets join the surface around them.
     fn swallow(&mut self, m: &Mesh, p: &Params) {
         let mut own: Vec<Vec<u32>> = vec![Vec::new(); self.surf.len()];
@@ -1031,4 +1066,47 @@ fn construction(surf: &[Surface], points: &[Vec<V3>], tol: f64) -> Vec<Extra> {
         }
     });
     line.chain(centres.into_iter().map(|(label, p)| Extra::Point { label, p })).collect()
+}
+
+#[cfg(test)]
+mod island_tests {
+    use super::*;
+
+    #[test]
+    fn only_islands_on_the_surface_join_it() {
+        // plate with a raised square
+        const N: usize = 60;
+        let at = |i: usize, j: usize| {
+            let up = (20..=22).contains(&i) && (20..=22).contains(&j);
+            V3([i as f64, j as f64, if up { 0.5 } else { 0.0 }])
+        };
+        let mut tri = Vec::new();
+        for i in 0..N {
+            for j in 0..N {
+                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                tri.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        let (noise, max_angle) = (1e-6, 0.5);
+        let m = Mesh::build(&tri, noise, max_angle).unwrap();
+        let mut seg = Segmentation::new(&m, Vec::new(), 0);
+        let inside = |c: V3, lo: f64| (lo..lo + 4.0).contains(&c[0]) && (lo..lo + 4.0).contains(&c[1]);
+        let part = |k: usize| -> Vec<u32> {
+            (0..m.t.len() as u32)
+                .filter(|&i| {
+                    let c = m.centroid[i as usize];
+                    k == if inside(c, 40.0) { 1 } else if inside(c, 19.0) { 2 } else { 0 }
+                })
+                .collect()
+        };
+        for k in 0..3 {
+            let mut s = Surface::new(Plane, V3::ZERO, V3([0.0, 0.0, 1.0]));
+            s.sign = m.normal[0][2].signum();
+            seg.put((s, part(k)));
+        }
+        seg.fixed[1] = true;
+        seg.islands(&m, &Params { noise, tol: 0.01, loose: true, max_angle, enabled: [true; 11] });
+        assert!(part(1).iter().all(|&i| seg.region[i as usize] == 0));
+        assert!(part(2).iter().all(|&i| seg.region[i as usize] == 2));
+    }
 }

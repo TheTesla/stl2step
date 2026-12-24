@@ -172,7 +172,32 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                 again |= pinned.insert(seq[0]) | pinned.insert(seq[seq.len() - 1]);
             }
         }
-        // so are contours that leave their surface
+        // corners of nearly tangential surfaces slide along the contour, which
+        // then turns back; they stay where the mesh has them
+        let turns: Vec<(usize, [usize; 2])> = b
+            .out
+            .faces
+            .par_iter()
+            .filter(|f| surf[f.surface].curved())
+            .flat_map_iter(|f| b.out.spikes(f, &surf[f.surface], p.tol))
+            .collect();
+        if !turns.is_empty() {
+            let mesh_vertex: HashMap<usize, u32> = b.vertex_of.iter().map(|(&m, &v)| (v, m)).collect();
+            for (v, edges) in turns {
+                if mesh_vertex.get(&v).is_some_and(|&v| pinned.insert(v)) {
+                    again = true;
+                    continue;
+                }
+                // pinned already, or a corner inside of one contour
+                for c in edges.map(|e| chain_of[e]) {
+                    if care[c] < 3 {
+                        care[c] += 1;
+                        again = true;
+                    }
+                }
+            }
+        }
+        // contours that leave their surface get less freedom, too
         let stray: HashSet<usize> = b
             .out
             .faces
@@ -204,7 +229,7 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                     let small = surf[f.surface].kind != Freeform && size[f.surface] <= 60;
                     e.extend(out.stray_edges(f, &surf[f.surface], if small { 5.0 } else { 25.0 } * p.tol));
                     let mut near: HashSet<u32> = e.iter().flat_map(|&e| chains[chain_of[e]].seq.iter().copied()).collect();
-                    near.extend(out.spikes(f, &surf[f.surface], p.tol).into_iter().filter_map(|v| mesh_vertex.get(&v)));
+                    near.extend(out.spikes(f, &surf[f.surface], p.tol).into_iter().filter_map(|v| mesh_vertex.get(&v.0)));
                     let r = f.surface as u32;
                     near.into_iter().flat_map(move |v| {
                         m.vt[m.vs[v as usize] as usize..m.vs[v as usize + 1] as usize]
@@ -318,7 +343,7 @@ impl Brep {
 
     /// Vertices where the contour turns back onto itself.  Kernels reject such
     /// needles, because the tolerance zones of both edges overlap.
-    fn spikes(&self, f: &Face, s: &Surface, tol: f64) -> Vec<usize> {
+    fn spikes(&self, f: &Face, s: &Surface, tol: f64) -> Vec<(usize, [usize; 2])> {
         let mut out = Vec::new();
         for lp in f.loops.iter().filter(|l| l.len() > 1) {
             for i in 0..lp.len() {
@@ -341,7 +366,7 @@ impl Brep {
                     })
                 };
                 if e != g && p.iter().all(|&x| near(x)) {
-                    out.push(self.edges[e].ends[usize::from(a)]);
+                    out.push((self.edges[e].ends[usize::from(a)], [e, g]));
                 }
             }
         }
@@ -929,5 +954,44 @@ impl<'a> Builder<'a> {
             .enumerate()
             .map(|(r, loops)| Face { surface: r, loops, body: body[r] })
             .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn polygon(p: &[[f64; 2]]) -> Brep {
+        let v: Vec<V3> = p.iter().map(|p| V3([p[0], p[1], 0.0])).collect();
+        let n = v.len();
+        let edge = |i: usize| Edge { ends: [i, (i + 1) % n], curve: Curve::Line { a: v[i], b: v[(i + 1) % n] } };
+        Brep {
+            edges: (0..n).map(edge).collect(),
+            faces: vec![Face { surface: 0, loops: vec![(0..n).map(|i| (i, true)).collect()], body: 0 }],
+            vertices: v,
+        }
+    }
+
+    #[test]
+    fn contour_turning_back_is_a_spike() {
+        let s = Surface::new(Plane, V3::ZERO, V3([0.0, 0.0, 1.0]));
+        // the third edge runs back along the second one
+        let b = polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [4.001, 2.0], [0.0, 3.0]]);
+        let found = b.spikes(&b.faces[0], &s, 0.01);
+        assert_eq!(found.iter().map(|x| x.0).collect::<Vec<_>>(), [2]);
+        let b = polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]]);
+        assert!(b.spikes(&b.faces[0], &s, 0.01).is_empty());
+    }
+
+    #[test]
+    fn tiny_edges_are_contracted() {
+        let mut b = polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 0.01], [4.0, 3.0], [0.0, 3.0]]);
+        b.contract(0.02);
+        assert_eq!(b.faces[0].loops[0].len(), 4);
+        for &(e, _) in &b.faces[0].loops[0] {
+            let e = &b.edges[e];
+            assert_eq!(e.curve.at(0.0), b.vertices[e.ends[0]]);
+            assert_eq!(e.curve.at(1.0), b.vertices[e.ends[1]]);
+        }
     }
 }
