@@ -56,3 +56,19 @@ def test_distance_to_triangles():
     tri = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], float)
     pts = np.array([[0.2, 0.2, 3], [-1, 0, 0], [2, 0, 0], [1, 1, 0]], float)
     assert np.allclose(verify.mesh_distance(pts, tri), [3, 1, 1, 0.5**0.5])
+
+
+def test_refined_tessellation_follows_the_surface():
+    # a quarter of a cylinder, first described by two triangles
+    uv = np.array([[0.0, 0.0], [np.pi / 2, 0.0], [np.pi / 2, 1.0], [0.0, 1.0]])
+
+    def value(u, v):
+        return np.cos(u), np.sin(u), v
+
+    xyz = np.array([value(*q) for q in uv])
+    tri = np.array([[0, 1, 2], [0, 2, 3]])
+    p, t = verify._refine(value, uv, xyz, tri, 1e-4)
+    n = np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]])
+    assert abs(np.linalg.norm(n, axis=1).sum() / 2 - np.pi / 2) < 1e-3
+    assert (np.einsum("ij,ij->i", n[:, :2], p[t].mean(axis=1)[:, :2]) > 0).all()
+    assert np.hypot(*p[t].mean(axis=1)[:, :2].T).min() > 1 - 5e-4

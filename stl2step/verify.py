@@ -85,6 +85,57 @@ def _to_face(shape):
     return (TopoDS.Face_s if hasattr(TopoDS, "Face_s") else TopoDS.Face)(shape)
 
 
+def _refine(value, uv, xyz, tri, limit, rounds=6, most=2_000_000):
+    """Divide the triangles of a tessellated face until they follow its surface.
+
+    ``value(u, v)`` evaluates the surface.  OpenCASCADE does not keep to the
+    requested deflection inside of large or strongly curved faces.  An edge is
+    halved in the parameter plane while the surface is more than ``limit`` away
+    from the chord.  Returns points and triangles.
+    """
+    done = np.zeros(0, dtype=np.int64)  # keys of edges that are fine
+    for _ in range(rounds):
+        if len(tri) > most:
+            break
+        ends = np.sort(tri[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+        keys, index = np.unique(ends[:, 0] * (1 << 32) + ends[:, 1], return_inverse=True)
+        a, b = keys >> 32, keys & 0xFFFFFFFF
+        new = np.flatnonzero(~np.isin(keys, done))
+        a, b = a[new], b[new]
+        off = np.zeros(len(new), dtype=bool)
+        # where a curve turns from left to right its middle lies on the chord
+        for x in (0.25, 0.75, 0.5):
+            mid = (1 - x) * uv[a] + x * uv[b]
+            at = np.array([value(u, v) for u, v in mid.tolist()]).reshape(-1, 3)
+            off |= np.linalg.norm(at - (1 - x) * xyz[a] - x * xyz[b], axis=1) > limit
+        done = np.union1d(done, keys[new[~off]])
+        if not off.any():
+            break
+        node = np.full(len(keys), -1)
+        node[new[off]] = len(uv) + np.arange(off.sum())
+        uv, xyz = np.concatenate([uv, mid[off]]), np.concatenate([xyz, at[off]])
+        m = node[index.reshape(-1, 3)]
+        n = (m >= 0).sum(axis=1)
+        out = [tri[n == 0]]
+        # turned so that the divided edges come first
+        for k in range(3):
+            i, j, h = k, (k + 1) % 3, (k + 2) % 3
+            s = (n == 1) & (m[:, i] >= 0)
+            p, q = tri[s], m[s]
+            out += [np.c_[p[:, i], q[:, i], p[:, h]], np.c_[q[:, i], p[:, j], p[:, h]]]
+            s = (n == 2) & (m[:, h] < 0)
+            p, q = tri[s], m[s]
+            out += [
+                np.c_[q[:, i], p[:, j], q[:, j]],
+                np.c_[p[:, i], q[:, i], q[:, j]],
+                np.c_[p[:, i], q[:, j], p[:, h]],
+            ]
+        p, q = tri[n == 3], m[n == 3]
+        out += [np.c_[p[:, k], q[:, k], q[:, k - 1]] for k in range(3)] + [q]
+        tri = np.concatenate(out)
+    return xyz, tri
+
+
 def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patience=30.0):
     """Compare a STEP file with the welded :class:`stl2step.mesh.Mesh`.
 
@@ -95,6 +146,7 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patie
     the seconds spent on each exact distance search.
     """
     from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
     from OCP.BRepCheck import BRepCheck_Analyzer
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
@@ -102,7 +154,7 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patie
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.gp import gp_Pnt
     from OCP.GProp import GProp_GProps
-    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED, TopAbs_SOLID
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS_Compound, TopoDS_Face
 
@@ -124,38 +176,46 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patie
     fine = max(3e-5 * mesh.size, 0.2 * tolerance)
     BRepMesh_IncrementalMesh(shape, fine, False, 0.1, True)
 
-    def measure(function, shapes, *flags):
-        exact = rough = 0.0
-        for x in shapes:
-            g = GProp_GProps()
-            function(x, g, 1e-6)
-            exact += g.Mass()
-            g = GProp_GProps()
-            function(x, g, *flags)
-            rough += g.Mass()
-        return exact if abs(exact - rough) <= 5e-4 * abs(rough) else rough
-
-    vol = measure(BRepGProp.VolumeProperties_s, solids, False, False, True)
-    area = measure(BRepGProp.SurfaceProperties_s, [only], False, True)
-
     # a face that lost its contour is shown as an endless sheet
     endless = sum(not any(True for _ in _explore(f, TopAbs_EDGE)) for f in faces)
     unmeshed = 0
     nodes, elements, count = [], [], 0
+    turned = np.array([[1, 0, 2]])
     for f in faces:
         loc = TopLoc_Location()
-        tr = BRep_Tool.Triangulation_s(f if isinstance(f, TopoDS_Face) else _to_face(f), loc)
+        f = f if isinstance(f, TopoDS_Face) else _to_face(f)
+        tr = BRep_Tool.Triangulation_s(f, loc)
         if tr is None:
             unmeshed += 1
             continue
-        for i in range(1, tr.NbNodes() + 1):
-            q = tr.Node(i).Transformed(loc.Transformation())
-            nodes.append((q.X(), q.Y(), q.Z()))
-        for i in range(1, tr.NbTriangles() + 1):
-            elements.append([count + k - 1 for k in tr.Triangle(i).Get()])
-        count = len(nodes)
-    nodes = np.array(nodes) if nodes else np.zeros((0, 3))
-    step_tri = nodes[np.array(elements)] if elements else np.zeros((0, 3, 3))
+        move, ids = loc.Transformation(), range(1, tr.NbNodes() + 1)
+        xyz = np.array([tr.Node(i).Transformed(move).Coord() for i in ids])
+        tri = np.array([tr.Triangle(i).Get() for i in range(1, tr.NbTriangles() + 1)]) - 1
+        if tr.HasUVNodes():
+            uv = np.array([tr.UVNode(i).Coord() for i in ids])
+            surface = BRepAdaptor_Surface(f)
+            xyz, tri = _refine(lambda u, v, s=surface: s.Value(u, v).Coord(), uv, xyz, tri, fine)
+        if f.Orientation() == TopAbs_REVERSED:
+            tri = np.take_along_axis(tri, np.repeat(turned, len(tri), axis=0), axis=1)
+        nodes.append(xyz)
+        elements.append(tri + count)
+        count += len(xyz)
+    nodes = np.concatenate(nodes) if nodes else np.zeros((0, 3))
+    step_tri = nodes[np.concatenate(elements)] if elements else np.zeros((0, 3, 3))
+
+    def measure(function, shape, rough):
+        g = GProp_GProps()
+        function(shape, g, 1e-6)
+        return g.Mass() if abs(g.Mass() - rough) <= 5e-4 * abs(rough) else rough
+
+    # faces of solids are oriented, so the divergence theorem applies
+    a, b, c = (step_tri - (nodes.mean(axis=0) if len(nodes) else 0.0)).transpose(1, 0, 2)
+    normal = np.cross(b - a, c - a)
+    vol = float((a * normal).sum()) / 6 if solids else 0.0
+    area = float(np.linalg.norm(normal, axis=1).sum()) / 2
+    if solids and not unmeshed:
+        vol = measure(BRepGProp.VolumeProperties_s, shape, vol)
+    area = measure(BRepGProp.SurfaceProperties_s, only, area)
 
     rng = np.random.default_rng(seed)
 

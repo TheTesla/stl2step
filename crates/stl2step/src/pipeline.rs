@@ -1,7 +1,7 @@
 //! The complete conversion: triangles in, STEP text and report out.
 
 use crate::brep::{self, Brep};
-use crate::general::{cost, freeform, sweeps, FACET};
+use crate::general::{cost, freeform, refit, sweeps, FACET};
 use crate::linalg::V3;
 use crate::merge::{merge, Candidate};
 use crate::mesh::{Mesh, NONE};
@@ -9,6 +9,7 @@ use crate::pattern::{self, Pattern};
 use crate::segment::{fit_patch, flatten, grow, has_evidence, segment, smooth_components, Facets, Params, Patch};
 use crate::step::{self, describe, Extra};
 use crate::surface::{Surface, *};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 use std::time::Instant;
@@ -167,6 +168,13 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         let mut groups = vec![Vec::new(); surf.len()];
         region.iter().enumerate().for_each(|(i, &r)| groups[r as usize].push(i as u32));
         let points: Vec<Vec<V3>> = groups.iter().map(|g| m.points(g)).collect();
+        if p.loose {
+            surf.par_iter_mut().zip(&groups).zip(&points).for_each(|((s, g), q)| {
+                if let Some(n) = refit(s, &m, g, q, p.tol) {
+                    *s = n;
+                }
+            });
+        }
         clean(&mut surf, &points, &groups, &p);
         lap("clean-up");
         let (brep, bad) = brep::build(&m, &region, &surf, &p);
@@ -365,6 +373,7 @@ impl Segmentation {
     /// A swept surface wins if its description is shorter than that of all the
     /// surfaces and left-over facets it replaces (minimum description length).
     fn sweep(&mut self, m: &Mesh, fac: &Facets, p: &Params) {
+        let certain = self.certain(m, p);
         let open: Vec<bool> = self.region.iter().map(|&r| r == NONE || !self.fixed[r as usize]).collect();
         let mut busy = vec![false; m.t.len()];
         for c in smooth_components(m, &open, p.max_angle) {
@@ -377,7 +386,28 @@ impl Segmentation {
                 c.iter().for_each(|&i| busy[i as usize] = true);
             }
         }
-        for (s, tris) in sweeps(m, &busy, p) {
+        let mut found = sweeps(m, &busy, p);
+        // A sweep that mostly consists of one certain surface would be shorter,
+        // but give away what is known exactly.  Sweep only what is around it.
+        let mut around = vec![false; m.t.len()];
+        let area = |t: &mut dyn Iterator<Item = u32>| t.map(|i| m.area[i as usize]).sum::<f64>();
+        found.retain(|(_, tris)| {
+            let sure = |i: u32| self.region[i as usize] != NONE && certain[self.region[i as usize] as usize];
+            let mut share: HashMap<u32, f64> = HashMap::new();
+            for &i in tris.iter().filter(|&&i| sure(i)) {
+                *share.entry(self.region[i as usize]).or_default() += m.area[i as usize];
+            }
+            let most = share.values().fold(0.0, |a: f64, &b| a.max(b));
+            let good = most < 0.5 * area(&mut tris.iter().copied());
+            if !good {
+                tris.iter().filter(|&&i| !sure(i)).for_each(|&i| around[i as usize] = true);
+            }
+            good
+        });
+        if around.contains(&true) {
+            found.extend(sweeps(m, &around, p));
+        }
+        for (s, tris) in found {
             let size = self.sizes();
             let mut hit: HashMap<u32, usize> = HashMap::new();
             tris.iter().for_each(|&i| *hit.entry(self.region[i as usize]).or_default() += 1);
@@ -386,11 +416,44 @@ impl Segmentation {
             hit.retain(|&r, n| r != NONE && 2 * *n > size[r as usize]);
             hit.retain(|&r, _| !self.fixed[r as usize]);
             old += hit.keys().map(|&r| cost(&self.surf[r as usize])).sum::<usize>();
-            if cost(&s) < old {
+            // What the sweep leaves over of them has to be described as well.
+            // Triangles close to it will join it later.
+            let off = |i: u32| s.max_dist(&m.tri(i as usize)) > 4.0 * p.tol;
+            let mut own = vec![false; m.t.len()];
+            tris.iter().for_each(|&i| own[i as usize] = true);
+            let rest: Vec<u32> = (0..m.t.len() as u32)
+                .filter(|&i| !own[i as usize] && hit.contains_key(&self.region[i as usize]) && off(i))
+                .collect();
+            if cost(&s) + FACET * fac.count(&rest) < old {
                 self.region.iter_mut().filter(|r| hit.contains_key(r)).for_each(|r| *r = NONE);
                 self.put((s, tris));
             }
         }
+    }
+
+    /// Large special surfaces that fit within the rounding noise although the
+    /// stage is a tolerant one.
+    fn certain(&self, m: &Mesh, p: &Params) -> Vec<bool> {
+        let mut keep = vec![false; self.surf.len()];
+        if !p.loose {
+            return keep;
+        }
+        let mut area = vec![[0.0; 2]; self.surf.len()];
+        for (i, &r) in self.region.iter().enumerate() {
+            if r != NONE && self.surf[r as usize].kind < Extrusion {
+                let a = &mut area[r as usize];
+                a[0] += m.area[i];
+                if self.surf[r as usize].max_dist(&m.tri(i)) <= 10.0 * p.noise {
+                    a[1] += m.area[i];
+                }
+            }
+        }
+        let size = self.sizes();
+        let whole: f64 = m.area.iter().sum();
+        for (k, a) in area.iter().enumerate() {
+            keep[k] = size[k] >= 300 && a[0] > 0.005 * whole && a[1] > 0.9 * a[0];
+        }
+        keep
     }
 
     /// Tolerance for meshes with unrecognised smooth areas.
@@ -775,6 +838,48 @@ impl Segmentation {
                     c.iter().for_each(|&j| self.region[j as usize] = r);
                 }
             }
+            self.strips(m, r, size[a] / 100 + 1, &s, p);
+        }
+    }
+
+    /// Strips that cut a large surface from one side to the other join it.
+    /// Unlike islands they touch other surfaces with their short ends.
+    fn strips(&mut self, m: &Mesh, r: u32, limit: usize, s: &Surface, p: &Params) {
+        // small regions that lie on the surface completely
+        let mut on: HashMap<u32, (usize, bool)> = HashMap::new();
+        for (i, &k) in self.region.iter().enumerate() {
+            if k == NONE || k == r {
+                continue;
+            }
+            let e = on.entry(k).or_insert((0, true));
+            e.0 += 1;
+            e.1 = e.1
+                && e.0 < limit
+                && s.max_dist(&m.tri(i)) <= 6.0 * p.tol
+                && (m.height[i] < 12.0 * p.tol || s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i]) > 0.8);
+        }
+        let mut open: Vec<bool> = self.region.iter().map(|k| on.get(k).is_some_and(|x| x.1)).collect();
+        for i in 0..m.t.len() {
+            if !open[i] {
+                continue;
+            }
+            let c = m.flood(i as u32, usize::MAX, |_, j| open[j]);
+            let part: std::collections::HashSet<u32> = c.iter().copied().collect();
+            let mut border = [0.0; 2];
+            for &j in &c {
+                open[j as usize] = false;
+                let t = m.tri(j as usize);
+                for k in 0..3 {
+                    let n = m.adj[j as usize][k];
+                    if n == NONE || !part.contains(&n) {
+                        let l = (t[(k + 1) % 3] - t[k]).norm();
+                        border[usize::from(n != NONE && self.region[n as usize] == r)] += l;
+                    }
+                }
+            }
+            if c.len() < limit && border[1] > 0.9 * (border[0] + border[1]) {
+                c.iter().for_each(|&j| self.region[j as usize] = r);
+            }
         }
     }
 
@@ -1158,6 +1263,42 @@ mod island_tests {
         seg.fixed[1] = true;
         seg.islands(&m, &Params { noise, tol: 0.01, loose: true, max_angle, enabled: [true; 11] });
         assert!(part(1).iter().all(|&i| seg.region[i as usize] == 0));
+        assert!(part(2).iter().all(|&i| seg.region[i as usize] == 2));
+    }
+
+    #[test]
+    fn strips_across_a_surface_join_it() {
+        // plate of 80 x 80 with a strip from side to side and a wide band
+        const N: usize = 80;
+        let mut tri = Vec::new();
+        for i in 0..N {
+            for j in 0..N {
+                let at = |i: usize, j: usize| V3([i as f64, j as f64, 0.0]);
+                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                tri.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        let (noise, max_angle) = (1e-6, 0.5);
+        let m = Mesh::build(&tri, noise, max_angle).unwrap();
+        // the strip is short enough for the limit of one percent
+        let kind = |c: V3| if c[0] < 20.0 { 2 } else if c[1] < 1.0 && c[0] < 50.0 { 1 } else { 0 };
+        let part = |k: usize| -> Vec<u32> {
+            (0..m.t.len() as u32).filter(|&i| kind(m.centroid[i as usize]) == k).collect()
+        };
+        let mut seg = Segmentation::new(&m, Vec::new(), 0);
+        let mut plane = Surface::new(Plane, V3::ZERO, V3([0.0, 0.0, 1.0]));
+        plane.sign = m.normal[0][2].signum();
+        (0..3).for_each(|k| seg.put((plane.clone(), part(k))));
+        let p = Params { noise, tol: 0.01, loose: true, max_angle, enabled: [true; 11] };
+        // half of its border belongs to the edge of the plate
+        seg.strips(&m, 0, 100, &plane, &p);
+        assert!(part(1).iter().all(|&i| seg.region[i as usize] == 1));
+        // now it lies in the middle, only its ends touch something else
+        let inner = |c: V3| (40.0..41.0).contains(&c[1]) && c[0] > 20.0;
+        let mid: Vec<u32> = (0..m.t.len() as u32).filter(|&i| inner(m.centroid[i as usize])).collect();
+        seg.put((plane.clone(), mid.clone()));
+        seg.strips(&m, 0, 200, &plane, &p);
+        assert!(mid.iter().all(|&i| seg.region[i as usize] == 0));
         assert!(part(2).iter().all(|&i| seg.region[i as usize] == 2));
     }
 }

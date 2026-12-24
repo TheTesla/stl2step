@@ -6,6 +6,7 @@ use crate::segment::{by_area, orientation, Facets, Params, Patch};
 use crate::spline::{order_points, Spline};
 use crate::surface::{cubic, motion_axis, HeightField, Surface, *};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Moves points along the motion into the profile plane.
@@ -64,7 +65,7 @@ fn drop_outliers(q: Vec<[f64; 2]>, tol: f64) -> (Vec<[f64; 2]>, f64) {
 
 /// Profile spline of a swept surface from its vertices.  `rough` accepts that
 /// some points do not belong to the sweep.
-fn fit_profile(s: &Surface, pts: &[V3], tol: f64, rough: bool) -> Option<Spline<2>> {
+fn fit_profile(s: &Surface, pts: &[V3], tol: f64, rough: bool, most: usize) -> Option<Spline<2>> {
     let mut q = section(s, pts);
     if q.len() > 5000 {
         let step = q.len() / 5000 + 1;
@@ -119,7 +120,7 @@ fn fit_profile(s: &Surface, pts: &[V3], tol: f64, rough: bool) -> Option<Spline<
             }
         }
     }
-    let mut prof = Spline::fit(&r, closed, 0.8 * tol, if rough { 90 } else { 160 }, false, rough, distinct).or_else(|| {
+    let mut prof = Spline::fit(&r, closed, 0.8 * tol, most, false, rough, distinct).or_else(|| {
         // few exact rings: interpolate them
         (r.len() <= 200 && distinct + 1 >= r.len()).then(|| Spline::interpolate(&r, closed))
     })?;
@@ -127,6 +128,37 @@ fn fit_profile(s: &Surface, pts: &[V3], tol: f64, rough: bool) -> Option<Spline<
         prof.extend(s.kind == Revolution);
     }
     Some(prof)
+}
+
+/// Fits the profile of a swept surface once more if some of its points, which
+/// joined it later, are off by more than twice the tolerance.
+pub fn refit(s: &Surface, m: &Mesh, tris: &[u32], pts: &[V3], tol: f64) -> Option<Surface> {
+    let off = |s: &Surface| pts.iter().filter(|&&q| s.dist(q) > 2.0 * tol).count();
+    let old = off(s);
+    if old == 0 || !matches!(s.kind, Extrusion | Revolution) {
+        return None;
+    }
+    // Points of the section that many vertices share are certain, stray
+    // vertices do not coincide.
+    let key = |q: &[f64; 2]| q.map(|x| (2.0 * x / tol).round() as i64);
+    let at: Vec<[i64; 2]> = section(s, pts).iter().map(key).collect();
+    let mut count: HashMap<[i64; 2], usize> = HashMap::new();
+    at.iter().for_each(|&k| *count.entry(k).or_default() += 1);
+    let rows: Vec<V3> = pts.iter().zip(&at).filter(|(_, k)| count[*k] >= 8).map(|x| *x.0).collect();
+    let mut ways = vec![(pts, false), (pts, true)];
+    if 5 * rows.len() > 4 * pts.len() {
+        ways.push((&rows, false));
+    }
+    ways.into_iter()
+        .filter_map(|(q, rough)| {
+            let mut n = s.clone();
+            n.profile = Some(Arc::new(fit_profile(s, q, tol, rough, if rough { 90 } else { 160 })?));
+            n.sign = orientation(&n, m, tris);
+            Some((off(&n), n))
+        })
+        .min_by_key(|x| x.0)
+        .filter(|x| 2 * x.0 < old)
+        .map(|x| x.1)
 }
 
 fn snap(d: V3) -> V3 {
@@ -256,7 +288,7 @@ fn polish_at(mut s: Surface, pts: &[V3], size: f64, tol: f64) -> Option<Surface>
     for (k, &part) in parts.iter().enumerate() {
         let few = slice(part);
         // the motion improves from slice to slice, so does the scatter
-        let prof = [1.0, 4.0, 15.0, 60.0, 250.0, 1000.0].iter().take_while(|&&f| f * tol < 0.01 * size).find_map(|&f| fit_profile(&s, &few, f * tol, true).map(|p| (p, f * tol)));
+        let prof = [1.0, 4.0, 15.0, 60.0, 250.0, 1000.0].iter().take_while(|&&f| f * tol < 0.01 * size).find_map(|&f| fit_profile(&s, &few, f * tol, true, 90).map(|p| (p, f * tol)));
         let Some((p, t)) = prof else {
             if k > 1 || good == 0 && k > 0 {
                 break;
@@ -339,7 +371,7 @@ fn positions(s: &Surface, pts: &[V3], tol: f64) -> usize {
 fn polish_exact(mut s: Surface, pts: &[V3], size: f64, tol: f64) -> Surface {
     let mut any = false;
     for relax in [30.0, 8.0, 2.0, 1.0, 1.0] {
-        match fit_profile(&s, pts, relax * tol, false) {
+        match fit_profile(&s, pts, relax * tol, false, 160) {
             Some(p) => s.profile = Some(Arc::new(p)),
             None if any => break,
             None => continue,
@@ -357,7 +389,7 @@ fn settle(mut s: Surface, pts: &[V3], seed: u32, known: bool, rough: bool, m: &M
     let mut pts = pts.to_vec();
     let mut stages: Vec<Patch> = Vec::new();
     for relax in [4.0, 2.0, 1.5, 1.0] {
-        let Some(q) = fit_profile(&s, &pts, relax * p.tol, rough) else { continue };
+        let Some(q) = fit_profile(&s, &pts, relax * p.tol, rough, if rough { 90 } else { 160 }) else { continue };
         s.profile = Some(Arc::new(q));
         s.sign = s.eval(m.centroid[seed as usize]).1.dot(m.normal[seed as usize]).signum();
         let tris = members(&s, m, seed, free, relax * p.tol, p.max_angle);
