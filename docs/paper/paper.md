@@ -17,9 +17,9 @@ are searched at the rounding noise of the file before any tolerance applies,
 and a surface replaces others only if this shortens the description. The same
 recognised axes seed a search for user-defined implicit geometries, given as
 signed or boolean functions, so that a mesh can also be turned into an implicit
-model. All 18 CAD meshes pass a comparison with the original; of 16 iso-surface
-parts only one passes, seven are invalid for a CAD kernel and six could not be
-verified in time.
+model. All 18 CAD meshes pass a comparison with the original; of 17 iso-surface
+parts only two pass, eight are valid but exceed a limit, three are invalid for a
+CAD kernel and four could not be verified in time.
 
 ## 1 Introduction
 
@@ -177,63 +177,66 @@ boolean expression, written as source code.
 Each STEP file was read back and meshed with OpenCASCADE, then compared with the
 STL in volume, area and distances in both directions. The limits follow from the
 chord height of the mesh. The machine (16 threads) was running other jobs, so
-the times are upper estimates. Conversion and verification together had 600 s.
+the times are upper estimates. Conversion and verification together had 1800 s.
 
 **CAD meshes.** All 18 examples are recognised without single triangles, are
-valid and stay within the limits. Each took less than 2.5 s.
+valid and stay within the limits. Each took less than 1.2 s.
 
-**Iso-surface meshes.** Of 16 reference parts only one, a plain block, passes.
-Two more are valid but slightly exceed a distance limit. Seven are rejected by
-OpenCASCADE, in most cases because of a few faces; for one of them (valve_screw)
-the measured area is wrong by 33 %. For six parts the verification did not
-finish in time, so nothing is claimed about their accuracy. The number of faces
-is 23 to 856 times smaller than the number of triangles, the block aside. The
-STEP file is nevertheless larger than the binary STL for five parts, because
-freeform patches and their contours need many numbers.
+**Iso-surface meshes.** Of 17 reference parts two pass: a plain block and
+`screwbar`, a building block with threaded holes (203 548 triangles, 811 faces).
+The mesh of the latter is open, so its volume could not be compared.
+Eight more are valid but exceed at least one limit, mostly a distance. Three are
+rejected by OpenCASCADE (clamp, screwgear, valve_screw); for valve_screw the
+measured area is wrong by 33 %. For four parts the verification did not finish in
+time, so nothing is claimed about their accuracy. The number of faces is 23 to
+2229 times smaller than the number of triangles, the block aside. The STEP file
+is nevertheless larger than the binary STL for five parts, because freeform
+patches and their contours need many numbers.
 
 **Table 2.** CAD meshes (`examples/stl`).
 
 | part | triangles | faces | single | time / s | STEP/STL | ΔV/V | ΔA/A | vertex dist. / mm | tolerance / mm | valid | within limits |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|---|
-| bearing_block | 2052 | 24 | 0 | 0.87 | 0.281 | -6.2e-05 | 5.5e-05 | 0.00026 | 0.0003 | yes | yes |
-| bottle_knob | 10108 | 29 | 0 | 0.56 | 0.103 | 6.3e-04 | 3.2e-04 | 0.00015 | 0.00015 | yes | yes |
-| cam | 1938 | 7 | 0 | 0.66 | 0.316 | 4.6e-04 | 4.0e-04 | 0.00017 | 0.00018 | yes | yes |
-| countersunk_plate | 2212 | 16 | 0 | 0.49 | 0.138 | -1.9e-04 | -5.1e-06 | 0.00022 | 0.00022 | yes | yes |
-| cross_drilled_ball | 6626 | 8 | 0 | 0.16 | 0.040 | 1.9e-03 | 5.6e-04 | 0.00015 | 0.00015 | yes | yes |
-| dice | 13548 | 28 | 0 | 0.14 | 0.032 | 2.4e-04 | 8.1e-04 | 0.0001 | 0.0001 | yes | yes |
-| ellipsoid | 10616 | 1 | 0 | 0.09 | 0.008 | 2.0e-03 | 7.6e-04 | 9.1e-05 | 9.2e-05 | yes | yes |
-| elliptic_plate | 788 | 4 | 0 | 0.05 | 0.121 | 4.5e-04 | 3.1e-04 | 0.0002 | 0.00021 | yes | yes |
-| flange | 9172 | 20 | 0 | 0.40 | 0.045 | 1.1e-04 | 2.2e-04 | 0.00035 | 0.00035 | yes | yes |
-| half_ball_pin | 1814 | 4 | 0 | 0.10 | 0.048 | 2.3e-03 | 8.7e-04 | 0.00012 | 0.00012 | yes | yes |
-| hollow_sphere | 8516 | 2 | 0 | 0.08 | 0.007 | 2.2e-03 | 1.8e-03 | 0.0001 | 0.0001 | yes | yes |
-| manifold_block | 7808 | 28 | 0 | 1.05 | 0.110 | -1.8e-04 | 9.9e-05 | 0.0003 | 0.00031 | yes | yes |
-| pipe_tee | 1136 | 7 | 0 | 0.19 | 0.303 | 6.9e-04 | 3.3e-04 | 0.00022 | 0.00022 | yes | yes |
-| rounded_box | 2396 | 26 | 0 | 0.83 | 0.188 | 4.6e-04 | 4.0e-04 | 9.2e-05 | 0.00011 | yes | yes |
-| slanted_cylinder | 280 | 3 | 0 | 0.04 | 0.261 | 1.1e-03 | 6.0e-04 | 7.4e-05 | 0.00011 | yes | yes |
-| torus_ring | 13440 | 1 | 0 | 0.13 | 0.004 | 2.4e-03 | 7.9e-04 | 0.00021 | 0.00021 | yes | yes |
-| two_bodies | 268 | 13 | 0 | 0.10 | 0.745 | -9.0e-05 | -6.3e-06 | 2.1e-07 | 0.00014 | yes | yes |
-| vase | 13306 | 3 | 0 | 2.34 | 0.012 | 6.9e-04 | 3.5e-04 | 0.0002 | 0.0002 | yes | yes |
+| bearing_block | 2052 | 24 | 0 | 0.46 | 0.281 | -6.2e-05 | 5.5e-05 | 0.00026 | 0.0003 | yes | yes |
+| bottle_knob | 10108 | 29 | 0 | 0.26 | 0.103 | 6.3e-04 | 3.2e-04 | 0.00015 | 0.00015 | yes | yes |
+| cam | 1938 | 7 | 0 | 0.41 | 0.316 | 4.6e-04 | 4.0e-04 | 0.00017 | 0.00018 | yes | yes |
+| countersunk_plate | 2212 | 16 | 0 | 0.30 | 0.138 | -1.9e-04 | -5.1e-06 | 0.00022 | 0.00022 | yes | yes |
+| cross_drilled_ball | 6626 | 8 | 0 | 0.07 | 0.040 | 1.9e-03 | 5.6e-04 | 0.00015 | 0.00015 | yes | yes |
+| dice | 13548 | 28 | 0 | 0.11 | 0.032 | 2.4e-04 | 8.1e-04 | 0.0001 | 0.0001 | yes | yes |
+| ellipsoid | 10616 | 1 | 0 | 0.06 | 0.008 | 2.0e-03 | 7.6e-04 | 9.1e-05 | 9.2e-05 | yes | yes |
+| elliptic_plate | 788 | 4 | 0 | 0.04 | 0.121 | 4.5e-04 | 3.1e-04 | 0.0002 | 0.00021 | yes | yes |
+| flange | 9172 | 20 | 0 | 0.22 | 0.045 | 1.1e-04 | 2.2e-04 | 0.00035 | 0.00035 | yes | yes |
+| half_ball_pin | 1814 | 4 | 0 | 0.05 | 0.048 | 2.3e-03 | 8.7e-04 | 0.00012 | 0.00012 | yes | yes |
+| hollow_sphere | 8516 | 2 | 0 | 0.06 | 0.007 | 2.2e-03 | 1.8e-03 | 0.0001 | 0.0001 | yes | yes |
+| manifold_block | 7808 | 28 | 0 | 0.61 | 0.110 | -1.8e-04 | 9.9e-05 | 0.0003 | 0.00031 | yes | yes |
+| pipe_tee | 1136 | 7 | 0 | 0.10 | 0.303 | 6.9e-04 | 3.3e-04 | 0.00022 | 0.00022 | yes | yes |
+| rounded_box | 2396 | 26 | 0 | 0.46 | 0.187 | 4.6e-04 | 4.0e-04 | 0.00011 | 0.00011 | yes | yes |
+| slanted_cylinder | 280 | 3 | 0 | 0.01 | 0.261 | 1.1e-03 | 6.0e-04 | 7.4e-05 | 0.00011 | yes | yes |
+| torus_ring | 13440 | 1 | 0 | 0.10 | 0.004 | 2.4e-03 | 7.9e-04 | 0.00021 | 0.00021 | yes | yes |
+| two_bodies | 268 | 13 | 0 | 0.04 | 0.745 | -9.0e-05 | -6.3e-06 | 2.1e-07 | 0.00014 | yes | yes |
+| vase | 13306 | 3 | 0 | 1.10 | 0.012 | 6.9e-04 | 3.5e-04 | 0.0002 | 0.0002 | yes | yes |
 
 **Table 3.** Iso-surface meshes of the reference set.
 
 | part | triangles | faces | single | time / s | STEP/STL | ΔV/V | ΔA/A | vertex dist. / mm | tolerance / mm | valid | within limits |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|---|
 | block | 12 | 6 | 0 | 0.01 | 7.225 | 0.0e+00 | 0.0e+00 | 0 | 0.0003 | yes | yes |
-| spirogear | 3424 | 149 | 115 | 5.28 | 1.747 | -3.3e-03 | 4.0e-03 | 0.017 | 0.0052 | yes | no |
-| spec_clamp | 8956 | 53 | 27 | 30.90 | 0.551 | -5.5e-03 | -3.3e-03 | 0.012 | 0.0041 | yes | no |
-| clamp | 35605 | 1108 | 399 | 27.48 | 1.978 | – | 6.7e-03 | 0.052 | 0.017 | no | no |
-| nut_knurl | 42220 | 566 | 220 | 74.95 | 1.121 | 3.0e-03 | 1.0e-02 | 0.028 | 0.0064 | no | no |
-| nut_closed | 171656 | 875 | 173 | 165.89 | 0.607 | – | – | – | 0.0046 | not verified | – |
-| nut_special | 90756 | 684 | 84 | 55.45 | 0.814 | 2.5e-03 | 2.9e-03 | 0.027 | 0.0057 | no | no |
-| screwgear | 76544 | 542 | 127 | 55.39 | 0.679 | – | – | – | 0.0061 | not verified | – |
-| screw_flat | 105144 | 619 | 353 | 47.96 | 0.912 | -5.5e-05 | 1.2e-03 | 0.014 | 0.0051 | no | no |
-| screw_flat_4 | 103708 | 805 | 488 | 83.42 | 1.244 | – | – | – | 0.0058 | not verified | – |
-| screw_headless | 118822 | 206 | 46 | 32.46 | 0.336 | – | – | – | 0.0055 | not verified | – |
-| screw_knurl | 138080 | 789 | 430 | 68.60 | 0.447 | – | – | – | 0.0055 | not verified | – |
-| screw_special | 137808 | 161 | 30 | 48.15 | 0.198 | – | – | – | 0.0056 | not verified | – |
-| valve_screw | 263510 | 1019 | 194 | 152.71 | 0.546 | – | 3.3e-01 | 0.032 | 0.005 | no | no |
-| screwbar | 203548 | 794 | 5 | 50.33 | 0.735 | – | -2.2e-03 | 0.0073 | 0.0041 | no | no |
-| thin_screwbar | 270732 | 643 | 9 | 85.18 | 0.478 | -2.7e-03 | -8.8e-04 | 0.0071 | 0.0049 | no | no |
+| spirogear | 3424 | 149 | 112 | 5.81 | 1.720 | -3.3e-03 | 4.0e-03 | 0.016 | 0.0052 | yes | no |
+| spec_clamp | 8956 | 50 | 24 | 21.59 | 0.539 | -3.6e-03 | 9.4e-04 | 0.012 | 0.0041 | yes | no |
+| clamp | 35605 | 1175 | 469 | 29.02 | 1.947 | – | 5.9e-03 | 0.052 | 0.017 | no | no |
+| nut_knurl | 42220 | 554 | 204 | 47.09 | 1.097 | 3.0e-03 | 9.8e-03 | 0.018 | 0.0064 | yes | no |
+| nut_closed | 171656 | 881 | 177 | 121.57 | 0.604 | – | – | – | 0.0046 | not verified | – |
+| nut_special | 90756 | 700 | 107 | 39.89 | 0.805 | 2.8e-03 | 2.9e-03 | 0.027 | 0.0057 | yes | no |
+| screwgear | 76544 | 548 | 139 | 30.93 | 0.667 | 4.3e-04 | 1.9e-03 | 0.038 | 0.0061 | no | no |
+| screw_flat | 105144 | 619 | 352 | 48.64 | 0.903 | -5.5e-05 | 1.2e-03 | 0.014 | 0.0051 | yes | no |
+| screw_flat_4 | 103708 | 804 | 490 | 97.59 | 1.243 | – | – | – | 0.0058 | not verified | – |
+| screw_headless | 118822 | 206 | 46 | 28.80 | 0.330 | -1.9e-03 | 2.2e-03 | 0.011 | 0.0055 | yes | no |
+| screw_knurl | 138080 | 787 | 426 | 85.17 | 0.448 | – | – | – | 0.0055 | not verified | – |
+| screw_special | 137808 | 169 | 38 | 42.71 | 0.199 | – | – | – | 0.0056 | not verified | – |
+| valve_screw | 263510 | 973 | 166 | 131.26 | 0.531 | – | 3.3e-01 | 0.029 | 0.005 | no | no |
+| screwbar | 203548 | 811 | 21 | 63.14 | 0.734 | – | 1.1e-03 | 0.0073 | 0.0041 | yes | yes |
+| thin_screwbar | 270732 | 650 | 15 | 96.01 | 0.459 | 8.7e-05 | 6.1e-04 | 0.0071 | 0.0049 | yes | no |
+| screwdriver | 677632 | 304 | 1 | 168.67 | 0.098 | -1.2e-03 | -6.6e-04 | 0.035 | 0.0025 | yes | no |
 
 ## 5 Limits
 
@@ -250,8 +253,9 @@ freeform patches and their contours need many numbers.
 Searching exactly first and tolerantly afterwards recovers CAD meshes completely,
 and recovers threads with lead, starts and sketches from iso-surface meshes. For
 iso-surface parts as a whole the goal is not reached: the results are compact,
-but most of them contain faces that a CAD kernel rejects. Robust contours of
-narrow faces and constraint-based blends are the next steps.
+but most of them deviate locally by more than the limits, and some contain faces
+that a CAD kernel rejects. Accurate narrow faces and constraint-based blends are
+the next steps.
 
 ## References
 

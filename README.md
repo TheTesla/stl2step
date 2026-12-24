@@ -14,9 +14,9 @@ triangles becomes 20 faces (planes, cylinders, cones, a torus) with exact radii.
 
 ![STL mesh with 28425 triangles beside the STEP faces found in it](docs/images/spirobrixx_cube.png)
 
-*A hard case, `tests/resources/spirobrixx_cube.stl`: 28425 triangles become 1568
+*A hard case, `tests/resources/spirobrixx_cube.stl`: 28425 triangles become 1580
 faces. Walls, rounded edges and corners are recognised; the twisted holes still
-fall into 905 freeform patches and 526 single triangles, and this part does not
+fall into 901 freeform patches and 544 single triangles, and this part does not
 pass the verification yet.*
 
 * **Surfaces**, the most special first: plane, cylinder, cone, sphere, torus,
@@ -70,8 +70,8 @@ print(result.report.surfaces)           # {'plane': 3, 'cylinder': 9, ...}
 Meshes exported from CAD systems are recognised completely in all
 [examples](examples/stl). Iso-surface meshes with rounded, blended shapes work
 to a varying degree: threads and planes are found exactly, blends become
-freeform patches, and OpenCASCADE still reports single invalid faces for some
-parts. See [the measurements](docs/paper/paper.md#4-results) and use `--verify`.
+freeform patches, many parts exceed a distance limit locally, and OpenCASCADE
+still reports invalid faces for some. Of 17 such parts two pass the verification. See [the measurements](docs/paper/paper.md#4-results) and use `--verify`.
 
 ## Author and license
 

@@ -3,7 +3,7 @@
  "parts": {
   "bearing_block": {
    "set": "examples",
-   "seconds": 0.871,
+   "seconds": 0.463,
    "triangles": 2052,
    "closed": true,
    "faces": 24,
@@ -25,7 +25,7 @@
   },
   "bottle_knob": {
    "set": "examples",
-   "seconds": 0.56,
+   "seconds": 0.264,
    "triangles": 10108,
    "closed": true,
    "faces": 29,
@@ -49,7 +49,7 @@
   },
   "cam": {
    "set": "examples",
-   "seconds": 0.663,
+   "seconds": 0.411,
    "triangles": 1938,
    "closed": true,
    "faces": 7,
@@ -72,7 +72,7 @@
   },
   "countersunk_plate": {
    "set": "examples",
-   "seconds": 0.492,
+   "seconds": 0.299,
    "triangles": 2212,
    "closed": true,
    "faces": 16,
@@ -95,7 +95,7 @@
   },
   "cross_drilled_ball": {
    "set": "examples",
-   "seconds": 0.161,
+   "seconds": 0.073,
    "triangles": 6626,
    "closed": true,
    "faces": 8,
@@ -118,7 +118,7 @@
   },
   "dice": {
    "set": "examples",
-   "seconds": 0.145,
+   "seconds": 0.106,
    "triangles": 13548,
    "closed": true,
    "faces": 28,
@@ -140,7 +140,7 @@
   },
   "ellipsoid": {
    "set": "examples",
-   "seconds": 0.087,
+   "seconds": 0.061,
    "triangles": 10616,
    "closed": true,
    "faces": 1,
@@ -161,7 +161,7 @@
   },
   "elliptic_plate": {
    "set": "examples",
-   "seconds": 0.053,
+   "seconds": 0.035,
    "triangles": 788,
    "closed": true,
    "faces": 4,
@@ -183,7 +183,7 @@
   },
   "flange": {
    "set": "examples",
-   "seconds": 0.399,
+   "seconds": 0.22,
    "triangles": 9172,
    "closed": true,
    "faces": 20,
@@ -207,7 +207,7 @@
   },
   "half_ball_pin": {
    "set": "examples",
-   "seconds": 0.105,
+   "seconds": 0.054,
    "triangles": 1814,
    "closed": true,
    "faces": 4,
@@ -231,7 +231,7 @@
   },
   "hollow_sphere": {
    "set": "examples",
-   "seconds": 0.084,
+   "seconds": 0.059,
    "triangles": 8516,
    "closed": true,
    "faces": 2,
@@ -252,7 +252,7 @@
   },
   "manifold_block": {
    "set": "examples",
-   "seconds": 1.051,
+   "seconds": 0.606,
    "triangles": 7808,
    "closed": true,
    "faces": 28,
@@ -276,7 +276,7 @@
   },
   "pipe_tee": {
    "set": "examples",
-   "seconds": 0.186,
+   "seconds": 0.1,
    "triangles": 1136,
    "closed": true,
    "faces": 7,
@@ -298,7 +298,7 @@
   },
   "rounded_box": {
    "set": "examples",
-   "seconds": 0.833,
+   "seconds": 0.459,
    "triangles": 2396,
    "closed": true,
    "faces": 26,
@@ -310,18 +310,18 @@
    "single_triangles": 0,
    "tolerance": 0.00011399999999999999,
    "stl_bytes": 119884,
-   "step_bytes": 22532,
+   "step_bytes": 22401,
    "valid": true,
-   "volume_error": 0.00045879728384945473,
-   "area_error": 0.0003967164971707682,
-   "vertex_distance": 9.157230613444932e-05,
-   "centroid_distance": 0.012302204205457955,
-   "back_distance": 0.013001538133399514,
+   "volume_error": 0.0004588054353635851,
+   "area_error": 0.000396722950114059,
+   "vertex_distance": 0.00010806665446191255,
+   "centroid_distance": 0.012603799363982112,
+   "back_distance": 0.012658468816268783,
    "problems": []
   },
   "slanted_cylinder": {
    "set": "examples",
-   "seconds": 0.035,
+   "seconds": 0.014,
    "triangles": 280,
    "closed": true,
    "faces": 3,
@@ -343,7 +343,7 @@
   },
   "torus_ring": {
    "set": "examples",
-   "seconds": 0.126,
+   "seconds": 0.103,
    "triangles": 13440,
    "closed": true,
    "faces": 1,
@@ -364,7 +364,7 @@
   },
   "two_bodies": {
    "set": "examples",
-   "seconds": 0.095,
+   "seconds": 0.036,
    "triangles": 268,
    "closed": true,
    "faces": 13,
@@ -386,7 +386,7 @@
   },
   "vase": {
    "set": "examples",
-   "seconds": 2.343,
+   "seconds": 1.098,
    "triangles": 13306,
    "closed": true,
    "faces": 3,
@@ -429,7 +429,7 @@
   },
   "spirogear": {
    "set": "reference",
-   "seconds": 5.283,
+   "seconds": 5.806,
    "triangles": 3424,
    "closed": true,
    "faces": 149,
@@ -439,190 +439,195 @@
     "revolution": 2,
     "freeform": 28
    },
-   "single_triangles": 115,
+   "single_triangles": 112,
    "tolerance": 0.005197746157631061,
    "stl_bytes": 171284,
-   "step_bytes": 299214,
+   "step_bytes": 294614,
    "valid": true,
-   "volume_error": -0.003280330541941656,
-   "area_error": 0.003958702684260462,
-   "vertex_distance": 0.016842129881014304,
+   "volume_error": -0.003263986487380799,
+   "area_error": 0.0039643035606040655,
+   "vertex_distance": 0.016366590560764945,
    "centroid_distance": 0.061675673788787196,
-   "back_distance": 0.07141934423418808,
+   "back_distance": 0.06851398899353607,
    "problems": [
-    "STL vertex 0.0168 away from STEP (limit 0.0156)"
+    "STL vertex 0.0164 away from STEP (limit 0.0156)"
    ]
   },
   "spec_clamp": {
    "set": "reference",
-   "seconds": 30.901,
+   "seconds": 21.589,
    "triangles": 8956,
    "closed": true,
-   "faces": 53,
+   "faces": 50,
    "surfaces": {
-    "plane": 27,
+    "plane": 24,
     "extrusion": 1,
     "revolution": 4,
     "freeform": 21
    },
-   "single_triangles": 27,
+   "single_triangles": 24,
    "tolerance": 0.0041015099331272705,
    "stl_bytes": 447884,
-   "step_bytes": 247000,
+   "step_bytes": 241222,
    "valid": true,
-   "volume_error": -0.0054898604821070895,
-   "area_error": -0.0033053017352606684,
+   "volume_error": -0.0036251387901730103,
+   "area_error": 0.0009371272814977516,
    "vertex_distance": 0.011673417628138338,
-   "centroid_distance": 0.04744958863690605,
-   "back_distance": 0.06559447679055505,
+   "centroid_distance": 0.0797220481349102,
+   "back_distance": 0.07467906899887068,
    "problems": [
-    "STEP point 0.0656 away from STL (limit 0.0574)"
+    "STL centroid 0.0797 away from STEP (limit 0.0574)",
+    "STEP point 0.0747 away from STL (limit 0.0574)"
    ]
   },
   "clamp": {
    "set": "reference",
-   "seconds": 27.482,
+   "seconds": 29.017,
    "triangles": 35605,
    "closed": false,
-   "faces": 1108,
+   "faces": 1175,
    "surfaces": {
-    "plane": 421,
+    "plane": 496,
     "cylinder": 9,
-    "cone": 35,
+    "cone": 29,
     "sphere": 1,
-    "extrusion": 20,
+    "extrusion": 21,
     "revolution": 2,
-    "freeform": 620
+    "freeform": 617
    },
-   "single_triangles": 399,
+   "single_triangles": 469,
    "tolerance": 0.017464758128591256,
    "stl_bytes": 1780334,
-   "step_bytes": 3521991,
+   "step_bytes": 3466015,
    "valid": false,
    "volume_error": null,
-   "area_error": 0.0066897572803605865,
+   "area_error": 0.005859970563490524,
    "vertex_distance": 0.05242406053119132,
-   "centroid_distance": 0.27765399655694545,
-   "back_distance": 0.48945699921730856,
+   "centroid_distance": 0.2776539965574062,
+   "back_distance": 0.4913702057490575,
    "problems": [
     "OpenCASCADE reports an invalid shape",
-    "5 faces cannot be displayed",
     "STL vertex 0.0524 away from STEP (limit 0.0524)",
     "STL centroid 0.278 away from STEP (limit 0.259)",
-    "STEP point 0.489 away from STL (limit 0.259)"
+    "STEP point 0.491 away from STL (limit 0.259)"
    ]
   },
   "nut_knurl": {
    "set": "reference",
-   "seconds": 74.955,
+   "seconds": 47.09,
    "triangles": 42220,
    "closed": true,
-   "faces": 566,
+   "faces": 554,
    "surfaces": {
-    "plane": 231,
+    "plane": 219,
     "extrusion": 59,
     "revolution": 1,
     "helical": 1,
     "freeform": 274
    },
-   "single_triangles": 220,
+   "single_triangles": 204,
    "tolerance": 0.0064230714935745795,
    "stl_bytes": 2111084,
-   "step_bytes": 2367413,
-   "valid": false,
-   "volume_error": 0.0030485236338753108,
-   "area_error": 0.010166320011746999,
-   "vertex_distance": 0.027509085925374537,
+   "step_bytes": 2316674,
+   "valid": true,
+   "volume_error": 0.0030186791087642995,
+   "area_error": 0.00982749970794794,
+   "vertex_distance": 0.017528031718858618,
    "centroid_distance": 0.07000130131658636,
-   "back_distance": 0.111263608901132,
+   "back_distance": 0.11328679095359226,
    "problems": [
-    "OpenCASCADE reports an invalid shape",
-    "2 faces cannot be displayed",
     "STEP faces reach 0.0857 beyond the part",
-    "STL vertex 0.0275 away from STEP (limit 0.0193)",
-    "STEP point 0.111 away from STL (limit 0.0785)"
+    "STEP point 0.113 away from STL (limit 0.0785)"
    ]
   },
   "nut_closed": {
    "set": "reference",
-   "seconds": 165.886,
+   "seconds": 121.569,
    "triangles": 171656,
    "closed": true,
-   "faces": 875,
+   "faces": 881,
    "surfaces": {
-    "plane": 210,
+    "plane": 215,
     "cylinder": 1,
     "cone": 1,
     "extrusion": 1,
     "revolution": 8,
-    "freeform": 654
+    "freeform": 655
    },
-   "single_triangles": 173,
+   "single_triangles": 177,
    "tolerance": 0.004603106351941061,
    "stl_bytes": 8582884,
-   "step_bytes": 5212518,
+   "step_bytes": 5181127,
    "problems": [
-    "no result within 600.0 s"
+    "no result within 1800.0 s"
    ]
   },
   "nut_special": {
    "set": "reference",
-   "seconds": 55.45,
+   "seconds": 39.89,
    "triangles": 90756,
    "closed": true,
-   "faces": 684,
+   "faces": 700,
    "surfaces": {
-    "plane": 135,
+    "plane": 160,
     "cylinder": 5,
-    "cone": 3,
+    "cone": 1,
     "sphere": 3,
-    "extrusion": 61,
+    "extrusion": 60,
     "revolution": 1,
-    "freeform": 476
+    "freeform": 470
    },
-   "single_triangles": 84,
+   "single_triangles": 107,
    "tolerance": 0.005681562098054592,
    "stl_bytes": 4537884,
-   "step_bytes": 3691677,
-   "valid": false,
-   "volume_error": 0.0024864748503181655,
-   "area_error": 0.002854856093962077,
-   "vertex_distance": 0.027211220381833396,
-   "centroid_distance": 0.07019617513891065,
-   "back_distance": 0.14229555747663958,
+   "step_bytes": 3651754,
+   "valid": true,
+   "volume_error": 0.0028170947159658066,
+   "area_error": 0.0028652037750049875,
+   "vertex_distance": 0.027246149982011976,
+   "centroid_distance": 0.06749157380183927,
+   "back_distance": 0.14672537234342062,
    "problems": [
-    "OpenCASCADE reports an invalid shape",
-    "8 faces cannot be displayed",
     "STL vertex 0.0272 away from STEP (limit 0.017)",
-    "STEP point 0.142 away from STL (limit 0.0762)"
+    "STEP point 0.147 away from STL (limit 0.0762)"
    ]
   },
   "screwgear": {
    "set": "reference",
-   "seconds": 55.392,
+   "seconds": 30.929,
    "triangles": 76544,
    "closed": true,
-   "faces": 542,
+   "faces": 548,
    "surfaces": {
-    "plane": 184,
+    "plane": 195,
     "cylinder": 5,
-    "cone": 5,
+    "cone": 2,
     "elliptic cylinder": 4,
-    "extrusion": 16,
+    "extrusion": 15,
     "revolution": 17,
-    "freeform": 311
+    "freeform": 310
    },
-   "single_triangles": 127,
+   "single_triangles": 139,
    "tolerance": 0.006107431734442734,
    "stl_bytes": 3827284,
-   "step_bytes": 2599945,
+   "step_bytes": 2553049,
+   "valid": false,
+   "volume_error": 0.0004296443841484976,
+   "area_error": 0.0018818876245076943,
+   "vertex_distance": 0.03809922399838802,
+   "centroid_distance": 0.09101154364951036,
+   "back_distance": 0.17172982793450978,
    "problems": [
-    "no result within 600.0 s"
+    "OpenCASCADE reports an invalid shape",
+    "2 faces cannot be displayed",
+    "STL vertex 0.0381 away from STEP (limit 0.0183)",
+    "STL centroid 0.091 away from STEP (limit 0.079)",
+    "STEP point 0.172 away from STL (limit 0.079)"
    ]
   },
   "screw_flat": {
    "set": "reference",
-   "seconds": 47.956,
+   "seconds": 48.638,
    "triangles": 105144,
    "closed": true,
    "faces": 619,
@@ -633,48 +638,46 @@
     "helical": 2,
     "freeform": 257
    },
-   "single_triangles": 353,
+   "single_triangles": 352,
    "tolerance": 0.005056470544392756,
    "stl_bytes": 5257284,
-   "step_bytes": 4795368,
-   "valid": false,
-   "volume_error": -5.526433578606493e-05,
-   "area_error": 0.0011769530276868334,
+   "step_bytes": 4749421,
+   "valid": true,
+   "volume_error": -5.5095341800592834e-05,
+   "area_error": 0.0011820611651911506,
    "vertex_distance": 0.013560842742190249,
    "centroid_distance": 0.03523970038995224,
-   "back_distance": 0.1307150226676806,
+   "back_distance": 0.12736871072676537,
    "problems": [
-    "OpenCASCADE reports an invalid shape",
-    "4 faces cannot be displayed",
-    "STEP point 0.131 away from STL (limit 0.0594)"
+    "STEP point 0.127 away from STL (limit 0.0594)"
    ]
   },
   "screw_flat_4": {
    "set": "reference",
-   "seconds": 83.424,
+   "seconds": 97.589,
    "triangles": 103708,
    "closed": true,
-   "faces": 805,
+   "faces": 804,
    "surfaces": {
-    "plane": 500,
-    "cylinder": 2,
-    "cone": 6,
+    "plane": 506,
+    "cylinder": 1,
+    "cone": 1,
     "extrusion": 3,
     "revolution": 5,
     "helical": 15,
-    "freeform": 274
+    "freeform": 273
    },
-   "single_triangles": 488,
+   "single_triangles": 490,
    "tolerance": 0.005754349262332134,
    "stl_bytes": 5185484,
-   "step_bytes": 6450459,
+   "step_bytes": 6443893,
    "problems": [
-    "no result within 600.0 s"
+    "no result within 1800.0 s"
    ]
   },
   "screw_headless": {
    "set": "reference",
-   "seconds": 32.458,
+   "seconds": 28.795,
    "triangles": 118822,
    "closed": true,
    "faces": 206,
@@ -689,143 +692,173 @@
    "single_triangles": 46,
    "tolerance": 0.005481180798156336,
    "stl_bytes": 5941184,
-   "step_bytes": 1993509,
+   "step_bytes": 1962389,
+   "valid": true,
+   "volume_error": -0.0018859658976838611,
+   "area_error": 0.002175362848763518,
+   "vertex_distance": 0.010836687289078606,
+   "centroid_distance": 0.05137698882076218,
+   "back_distance": 0.08786414076854784,
    "problems": [
-    "no result within 600.0 s"
+    "STEP point 0.0879 away from STL (limit 0.0683)"
    ]
   },
   "screw_knurl": {
    "set": "reference",
-   "seconds": 68.603,
+   "seconds": 85.166,
    "triangles": 138080,
    "closed": true,
-   "faces": 789,
+   "faces": 787,
    "surfaces": {
-    "plane": 461,
+    "plane": 458,
     "extrusion": 6,
     "revolution": 5,
     "helical": 1,
-    "freeform": 316
+    "freeform": 317
    },
-   "single_triangles": 430,
+   "single_triangles": 426,
    "tolerance": 0.005511049840287099,
    "stl_bytes": 6904084,
-   "step_bytes": 3084819,
+   "step_bytes": 3094324,
    "problems": [
-    "no result within 600.0 s"
+    "no result within 1800.0 s"
    ]
   },
   "screw_special": {
    "set": "reference",
-   "seconds": 48.147,
+   "seconds": 42.709,
    "triangles": 137808,
    "closed": true,
-   "faces": 161,
+   "faces": 169,
    "surfaces": {
-    "plane": 33,
+    "plane": 42,
     "cylinder": 1,
-    "cone": 3,
+    "cone": 2,
     "revolution": 3,
     "helical": 3,
     "freeform": 118
    },
-   "single_triangles": 30,
+   "single_triangles": 38,
    "tolerance": 0.005554243474044383,
    "stl_bytes": 6890484,
-   "step_bytes": 1366742,
+   "step_bytes": 1367894,
    "problems": [
-    "no result within 600.0 s"
+    "no result within 1800.0 s"
    ]
   },
   "valve_screw": {
    "set": "reference",
-   "seconds": 152.71,
+   "seconds": 131.264,
    "triangles": 263510,
    "closed": false,
-   "faces": 1019,
+   "faces": 973,
    "surfaces": {
-    "plane": 218,
-    "cylinder": 1,
+    "plane": 177,
     "cone": 2,
     "revolution": 2,
     "helical": 3,
-    "freeform": 793
+    "freeform": 789
    },
-   "single_triangles": 194,
+   "single_triangles": 166,
    "tolerance": 0.004980972663712283,
    "stl_bytes": 13175584,
-   "step_bytes": 7188440,
+   "step_bytes": 6990914,
    "valid": false,
    "volume_error": null,
-   "area_error": 0.32526821130426176,
-   "vertex_distance": 0.03165577737350508,
+   "area_error": 0.3332075123601457,
+   "vertex_distance": 0.029089572798040624,
    "centroid_distance": 0.05094693785320161,
-   "back_distance": 0.09783999828024476,
+   "back_distance": 0.1021184634525567,
    "problems": [
     "OpenCASCADE reports an invalid shape",
-    "7 faces cannot be displayed",
-    "STEP faces reach 0.113 beyond the part",
-    "area differs by 2819.56 (limit 186)",
-    "STL vertex 0.0317 away from STEP (limit 0.0149)",
-    "STEP point 0.0978 away from STL (limit 0.0708)"
+    "4 faces cannot be displayed",
+    "STEP faces reach 0.0947 beyond the part",
+    "area differs by 2888.38 (limit 186)",
+    "STL vertex 0.0291 away from STEP (limit 0.0149)",
+    "STEP point 0.102 away from STL (limit 0.0708)"
    ]
   },
   "screwbar": {
    "set": "reference",
-   "seconds": 50.331,
+   "seconds": 63.144,
    "triangles": 203548,
    "closed": false,
-   "faces": 794,
+   "faces": 811,
    "surfaces": {
-    "plane": 25,
+    "plane": 41,
     "cylinder": 11,
     "sphere": 6,
     "revolution": 3,
-    "freeform": 749
+    "freeform": 750
    },
-   "single_triangles": 5,
+   "single_triangles": 21,
    "tolerance": 0.004130128717612193,
    "stl_bytes": 10177484,
-   "step_bytes": 7480648,
-   "valid": false,
+   "step_bytes": 7470834,
+   "valid": true,
    "volume_error": null,
-   "area_error": -0.0021968053976398894,
+   "area_error": 0.0010861548254934572,
    "vertex_distance": 0.00734041539983958,
-   "centroid_distance": 0.048057682540441814,
-   "back_distance": 0.06133043417449405,
-   "problems": [
-    "OpenCASCADE reports an invalid shape",
-    "12 faces cannot be displayed"
-   ]
+   "centroid_distance": 0.04805768254057921,
+   "back_distance": 0.06646336363176132,
+   "problems": []
   },
   "thin_screwbar": {
    "set": "reference",
-   "seconds": 85.179,
+   "seconds": 96.008,
    "triangles": 270732,
    "closed": true,
-   "faces": 643,
+   "faces": 650,
    "surfaces": {
-    "plane": 32,
+    "plane": 38,
     "cylinder": 9,
     "sphere": 3,
     "ellipsoid": 2,
     "extrusion": 4,
-    "freeform": 593
+    "freeform": 594
    },
-   "single_triangles": 9,
+   "single_triangles": 15,
    "tolerance": 0.004853181581213463,
    "stl_bytes": 13536684,
-   "step_bytes": 6475354,
-   "valid": false,
-   "volume_error": -0.0027365077514837077,
-   "area_error": -0.0008820025019362632,
-   "vertex_distance": 0.007052291075984832,
+   "step_bytes": 6214745,
+   "valid": true,
+   "volume_error": 8.696817013409408e-05,
+   "area_error": 0.0006071914170739934,
+   "vertex_distance": 0.007052291075985681,
    "centroid_distance": 0.051330167978966085,
-   "back_distance": 0.07764805244503832,
+   "back_distance": 0.06681247097181621,
    "problems": [
-    "OpenCASCADE reports an invalid shape",
-    "7 faces cannot be displayed",
-    "STEP point 0.0776 away from STL (limit 0.0641)"
+    "STEP point 0.0668 away from STL (limit 0.0641)"
+   ]
+  },
+  "screwdriver": {
+   "set": "reference",
+   "seconds": 168.667,
+   "triangles": 677632,
+   "closed": true,
+   "faces": 304,
+   "surfaces": {
+    "plane": 6,
+    "cylinder": 1,
+    "ellipsoid": 5,
+    "extrusion": 3,
+    "revolution": 20,
+    "freeform": 269
+   },
+   "single_triangles": 1,
+   "tolerance": 0.0024538701308087565,
+   "stl_bytes": 33881684,
+   "step_bytes": 3335590,
+   "valid": true,
+   "volume_error": -0.0012003658319251764,
+   "area_error": -0.0006601710925662196,
+   "vertex_distance": 0.035031676326836174,
+   "centroid_distance": 0.03234366417858305,
+   "back_distance": 0.05943155095265218,
+   "problems": [
+    "volume differs by -213.211 (limit 167)",
+    "STL vertex 0.035 away from STEP (limit 0.00736)",
+    "STEP point 0.0594 away from STL (limit 0.0513)"
    ]
   }
  }

@@ -16,8 +16,8 @@ Zylinder, Kegel, ein Torus) mit exakten Radien.
 ![STL-Netz mit 28425 Dreiecken neben den daraus erkannten STEP-Flächen](docs/images/spirobrixx_cube.png)
 
 *Ein schwieriger Fall, `tests/resources/spirobrixx_cube.stl`: Aus 28425 Dreiecken
-werden 1568 Flächen. Wände, verrundete Kanten und Ecken werden erkannt; die
-verdrehten Öffnungen zerfallen noch in 905 Freiformflächen und 526 einzelne
+werden 1580 Flächen. Wände, verrundete Kanten und Ecken werden erkannt; die
+verdrehten Öffnungen zerfallen noch in 901 Freiformflächen und 544 einzelne
 Dreiecke, und die Prüfung besteht dieses Teil noch nicht.*
 
 * **Flächen** vom Speziellen zum Allgemeinen: Ebene, Zylinder, Kegel, Kugel,
@@ -76,8 +76,9 @@ print(ergebnis.report.surfaces)         # {'plane': 3, 'cylinder': 9, ...}
 Netze aus CAD-Systemen werden in allen [Beispielen](examples/stl) vollständig
 erkannt. Bei Iso-Flächen-Netzen mit verrundeten, verschliffenen Formen ist das
 Ergebnis unterschiedlich gut: Gewinde und Ebenen werden exakt gefunden,
-Übergänge werden zu Freiformflächen, und bei einigen Teilen meldet OpenCASCADE
-noch einzelne ungültige Flächen. Siehe
+Übergänge werden zu Freiformflächen, viele Teile überschreiten örtlich eine
+Abstandsgrenze, und bei einigen meldet OpenCASCADE noch ungültige Flächen. Von 17
+solchen Teilen bestehen zwei die Prüfung. Siehe
 [Messungen](docs/paper/paper.md#4-results); im Zweifel `--verify` benutzen.
 
 ## Autor und Lizenz
