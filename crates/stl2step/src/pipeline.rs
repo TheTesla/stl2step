@@ -123,6 +123,9 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     // can tell would break it into pieces
     p.tol = p.tol.max(0.002 * m.grid);
     seg.sweep(&m, &fac, &p);
+    if m.grid > 0.0 {
+        seg.join_equal(&m, &p);
+    }
     lap("swept surfaces");
     seg.sharpen(&m, &p);
     seg.blend(&mut m, &fac, &p);
@@ -172,6 +175,8 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     }
     let tol = p.tol;
     let mut round = 0;
+    type Round = (Vec<u32>, Vec<Surface>, Vec<Vec<u32>>, Vec<Vec<V3>>, brep::Brep);
+    let mut best: Option<((usize, usize), Round)> = None;
     let mut before: Vec<u32> = Vec::new();
     let (region, mut surf, groups, points, brep) = loop {
         if p.loose {
@@ -203,11 +208,18 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         }
         clean(&mut surf, &points, &groups, &p);
         lap("clean-up");
-        let (brep, bad) = brep::build(&m, &region, &surf, &p);
+        let (brep, bad, broken) = brep::build(&m, &region, &surf, &p);
         lap("contours");
         round += 1;
-        if bad.is_empty() || bad == before || round > 5 {
-            break (region, surf, groups, points, brep);
+        // Taking a surface apart does not always help: the best round counts.
+        // Faces and triangles in question are both pieces that are too many.
+        let score = (broken, brep.faces.len() + bad.len());
+        let done = bad.is_empty() || bad == before || round > 5;
+        if best.as_ref().is_none_or(|b| score < b.0) {
+            best = Some((score, (region.clone(), surf, groups.clone(), points, brep)));
+        }
+        if done {
+            break best.unwrap().1;
         }
         // small surfaces that fail twice are accidental
         before = bad.clone();
@@ -249,8 +261,19 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     let mut points = points;
     for f in &brep.faces {
         for &(e, _) in f.loops.iter().flatten() {
-            points[f.surface].extend((0..=16).map(|i| brep.edges[e].curve.at(i as f64 / 16.0)));
+            points[f.surface].extend(brep.edges[e].curve.sample(16));
         }
+    }
+    for f in &brep.faces {
+        let edge = |&(e, fwd): &(usize, bool)| {
+            let mut q = brep.edges[e].curve.sample(8);
+            if !fwd {
+                q.reverse();
+            }
+            q
+        };
+        let loops: Vec<Vec<V3>> = f.loops.iter().map(|l| l.iter().flat_map(edge).collect()).collect();
+        turn_poles(&mut surf[f.surface], &loops);
     }
     for (s, q) in surf.iter_mut().zip(&points) {
         turn_seam(s, q);
@@ -378,20 +401,31 @@ impl Segmentation {
         crate::coaxial::axes(order.into_iter().map(|r| &self.surf[r]), m.size, 8)
     }
 
-    /// One surface found in several areas becomes one patch.
+    /// One surface found in several areas becomes one patch.  A sweep or an
+    /// uncertain patch that lies on a certain surface is a part of it as well.
     fn join_equal(&mut self, m: &Mesh, p: &Params) {
         let mut groups = vec![Vec::new(); self.surf.len()];
         self.region.iter().enumerate().filter(|x| *x.1 != NONE).for_each(|(i, &r)| groups[r as usize].push(i as u32));
-        let mut order: Vec<usize> = (0..groups.len()).filter(|&r| self.fixed[r] && !groups[r].is_empty()).collect();
-        order.sort_by_key(|&r| (std::cmp::Reverse(groups[r].len()), r));
+        let mut order: Vec<usize> = (0..groups.len()).filter(|&r| !groups[r].is_empty()).collect();
+        order.sort_by_key(|&r| (!self.fixed[r], std::cmp::Reverse(groups[r].len()), r));
         let points: Vec<Vec<V3>> = groups.iter().map(|g| m.points(g)).collect();
         for (k, &b) in order.iter().enumerate() {
+            let t = &self.surf[b];
+            // A sweep that lies mostly on something larger is no surface.  Points
+            // of a CAD mesh tell nothing here, they are all on the borders.
+            let guess = m.grid > 0.0 && !self.fixed[b] && t.kind >= Extrusion;
             let on = |a: usize| {
-                let (s, t) = (&self.surf[a], &self.surf[b]);
-                s.kind == t.kind && s.kind < Extrusion && points[b].iter().all(|&q| s.dist(q) <= p.tol)
+                let s = &self.surf[a];
+                if !guess {
+                    self.fixed[a] && self.fixed[b] && s.kind < Extrusion && s.kind == t.kind && points[b].iter().all(|&q| s.dist(q) <= p.tol)
+                } else {
+                    let tol = if s.kind < Extrusion { p.tol } else { 3.0 * p.tol.max(s.slack) };
+                    2 * points[b].iter().filter(|&&q| s.dist(q) <= tol).count() > points[b].len()
+                }
             };
             if let Some(&a) = order[..k].iter().find(|&&a| on(a)) {
-                groups[b].iter().for_each(|&i| self.region[i as usize] = a as u32);
+                let to = if guess { NONE } else { a as u32 };
+                groups[b].iter().for_each(|&i| self.region[i as usize] = to);
             }
         }
     }
@@ -399,9 +433,17 @@ impl Segmentation {
     /// Surfaces of closed form around the axes that are certain.
     fn coaxial(&mut self, m: &Mesh, p: &Params) {
         let axes = self.axes(m, |r| self.fixed[r]);
-        for g in crate::coaxial::coaxial(m, &axes, &mut self.free(), p) {
-            self.put(g);
-            *self.fixed.last_mut().unwrap() = true;
+        let known: Vec<Surface> = self.surf.iter().zip(&self.fixed).filter(|x| *x.1).map(|x| x.0.clone()).collect();
+        // what follows from certain surfaces takes precedence over guesses
+        for guesses in [false, true] {
+            let open = |&r: &u32| r == NONE || guesses && !self.fixed[r as usize];
+            let mut free: Vec<bool> = self.region.iter().map(open).collect();
+            let mut found = crate::coaxial::coaxial(m, &axes, &mut free, p);
+            found.extend(crate::coaxial::corners(m, &known, &mut free, p));
+            for g in found {
+                self.put(g);
+                *self.fixed.last_mut().unwrap() = true;
+            }
         }
     }
 
@@ -447,6 +489,59 @@ impl Segmentation {
             self.put(g);
             *self.fixed.last_mut().unwrap() = true;
         }
+    }
+
+    /// Divides the triangles across truncated edges and corners.
+    ///
+    /// Two patches may only meet where their surfaces meet.  In a corner with
+    /// thin wedges the mesh connects surfaces that have nothing to do with each
+    /// other there.  Every triangle takes the surface out of its neighbourhood
+    /// for which its own distance and the distances of its borders from the
+    /// intersection curves are least.
+    fn settle(&mut self, m: &Mesh, free: &[usize]) {
+        // distance of a point from the intersection curve of two surfaces
+        let gap = |a: u32, b: u32, q: V3| {
+            let [(d, n), (e, o)] = [a, b].map(|r| self.surf[r as usize].eval(q)).map(|(d, g)| (d, g.unit()));
+            let c = n.dot(o);
+            ((d * d + e * e - 2.0 * c * d * e).max(0.0) / (1.0 - c * c).max(1e-2)).sqrt()
+        };
+        let cost = |region: &[u32], i: usize, r: u32| {
+            let t = m.tri(i);
+            let border = |k: usize| {
+                let j = m.adj[i][k];
+                let o = if j == NONE { NONE } else { region[j as usize] };
+                if o == NONE || o == r {
+                    0.0
+                } else {
+                    gap(r, o, (t[k] + t[(k + 1) % 3]) * 0.5)
+                }
+            };
+            self.surf[r as usize].dist(m.centroid[i]) + (0..3).map(border).sum::<f64>()
+        };
+        let mut region = self.region.clone();
+        for _ in 0..20 {
+            let mut changed = false;
+            for &i in free {
+                let old = region[i];
+                let mut best = (cost(&region, i, old), old);
+                for j in m.adj[i].iter().filter(|&&j| j != NONE) {
+                    let r = region[*j as usize];
+                    if r != NONE && r != old && r != best.1 {
+                        let c = cost(&region, i, r);
+                        // strictly less, or it might go on for ever
+                        if c < best.0 * (1.0 - 1e-9) {
+                            best = (c, r);
+                        }
+                    }
+                }
+                changed |= best.1 != old;
+                region[i] = best.1;
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.region = region;
     }
 
     /// Closes the edges an iso-surface mesh has truncated.
@@ -572,7 +667,11 @@ impl Segmentation {
             };
             let whole = at[0].iter().copied().filter(|r| at[1].contains(r) && at[2].contains(r) && facing(*r) > 0.7);
             let to = whole.max_by(|&a, &b| facing(a).total_cmp(&facing(b))).or_else(|| {
-                at.iter().flat_map(|a| a.iter().copied()).max_by_key(|&r| rank(r))
+                // The nearest one.  This divides a truncated edge along its
+                // bisector and leaves a strip for a chamfer hardly wider than
+                // a cell, no matter how large the surfaces are.
+                let far = |r: u32| self.surf[r as usize].dist(m.centroid[i]);
+                at.iter().flat_map(|a| a.iter().copied()).min_by(|&a, &b| far(a).total_cmp(&far(b)).then(a.cmp(&b)))
             });
             todo.push((i, to.unwrap()));
         }
@@ -580,6 +679,7 @@ impl Segmentation {
         for &(i, r) in &todo {
             self.region[i] = r;
         }
+        self.settle(m, &todo.iter().map(|x| x.0).collect::<Vec<_>>());
         // splinters without connection to their surface go to a neighbour
         for _ in 0..6 {
             let mut reached = core.clone();
@@ -602,7 +702,9 @@ impl Segmentation {
             let mut change = Vec::new();
             for i in lost {
                 let near = m.adj[i].iter().filter(|&&j| j != NONE && reached[j as usize]).map(|&j| self.region[j as usize]);
-                if let Some(r) = near.max_by_key(|&r| (m.t[i].iter().filter(|&&v| on[v as usize].contains(&r)).count(), rank(r))) {
+                let count = |r: u32| m.t[i].iter().filter(|&&v| on[v as usize].contains(&r)).count();
+                // without a single common vertex it is a piece of its own
+                if let Some(r) = near.filter(|&r| count(r) > 0).max_by_key(|&r| (count(r), rank(r))) {
                     change.push((i, r));
                 }
             }
@@ -1316,6 +1418,38 @@ impl Segmentation {
             }
         }
     }
+}
+
+/// Lets the contours of an ellipsoid run around its poles, if they can.
+///
+/// The surface is a spline in STEP.  Beside the poles a contour does not tell
+/// a kernel which side of it is meant.
+fn turn_poles(s: &mut Surface, loops: &[Vec<V3>]) {
+    if s.kind != Kind::Ellipsoid || loops.is_empty() {
+        return;
+    }
+    let turned = |s: &Surface| {
+        let mut s = s.clone();
+        (s.x, s.y, s.z) = (s.y, s.z, s.x);
+        s.s = [s.s[1], s.s[2], s.s[0]];
+        s
+    };
+    let around = |s: &Surface| {
+        let turns = |l: &Vec<V3>| {
+            let q: Vec<[f64; 2]> = l.iter().map(|&p| s.local(p)).map(|q| [q[0] / s.s[0], q[1] / s.s[1]]).collect();
+            let step = |i: usize| {
+                let (a, b) = (q[i], q[(i + 1) % q.len()]);
+                (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1])
+            };
+            (0..q.len()).map(step).sum::<f64>().abs() > PI
+        };
+        loops.iter().filter(|l| turns(l)).count()
+    };
+    let second = turned(s);
+    let third = turned(&second);
+    // the first one of equals, so nothing turns without need
+    let best = [s.clone(), second, third].into_iter().rev().max_by_key(around);
+    *s = best.unwrap();
 }
 
 /// Turns the seam of a rotational surface into the gap its points leave.

@@ -38,6 +38,17 @@ impl Curve {
             Curve::Spline(p) => V3(p.at(s)),
         }
     }
+
+    /// Points along the curve in at least `n` steps, dense enough to follow
+    /// its windings.
+    pub fn sample(&self, n: usize) -> Vec<V3> {
+        let n = match self {
+            Line { .. } => n,
+            Curve::Conic { u0, u1, .. } => n.max(((u1 - u0).abs() / 0.3).ceil() as usize),
+            Curve::Spline(p) => n.max(4 * p.nodes.len()),
+        };
+        (0..=n).map(|i| self.at(i as f64 / n as f64)).collect()
+    }
 }
 
 /// Full conic used while fitting.

@@ -248,7 +248,7 @@ fn touch(p: V3, on: &[&Surface], noise: f64, tol: f64, h: f64) -> Option<V3> {
     (on.iter().all(|s| s.dist(q) <= tol) && pairs.iter().all(near)).then_some(q)
 }
 
-pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, Vec<u32>) {
+pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, Vec<u32>, usize) {
     let mut care: Vec<u8> = Vec::new();
     // the last resort are mesh edges, but on a grid those are beside the surfaces
     let most = if m.grid > 0.0 { 2 } else { 3 };
@@ -292,12 +292,12 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
         // a truncated edge runs beside the mesh
         let limit: Vec<f64> = (b.out.edges.iter().zip(&chain_of))
             .map(|(e, &c)| {
-                let sine = (0..=8).map(|i| sine(e.curve.at(i as f64 / 8.0), &b.on(&chains[c].sig)));
+                let sine = e.curve.sample(8).into_iter().map(|q| sine(q, &b.on(&chains[c].sig)));
                 apart + m.hidden(sine.fold(1.0, f64::min), p.max_angle)
             })
             .collect();
         if !p.loose {
-            return (b.out, Vec::new());
+            return (b.out, Vec::new(), 0);
         }
         // contours are only as exact as the surfaces they lie on
         let exact: Vec<f64> = chain_of.iter().map(|&c| b.tol_on(&b.on(&chains[c].sig))).collect();
@@ -314,8 +314,9 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                 again = true;
             } else if pinned.insert(seq[0]) | pinned.insert(seq[seq.len() - 1]) {
                 again = true;
-            } else if *c < 3 {
-                // mesh edges do not cross, however little they fit
+            } else if *c < 3 && seq.len() <= 8 {
+                // Mesh edges do not cross, however little they fit.  A long
+                // contour would suffer everywhere from a defect at one end.
                 *c = 3;
                 again = true;
             }
@@ -379,6 +380,24 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
             }
         }
         if !again {
+            // Vertices beside the surfaces of all their triangles.  Such a strip
+            // no wider than a cell is a corner that the mesh cannot resolve,
+            // anything larger is a surface that is missing.
+            let off: Vec<bool> = (0..m.v.len())
+                .into_par_iter()
+                .map(|v| {
+                    m.around(v).iter().all(|&j| {
+                        let s = &surf[region[j as usize] as usize];
+                        s.dist(m.v[v]) > 3.0 * p.tol.max(s.slack)
+                    })
+                })
+                .collect();
+            let deep = |v: usize| {
+                let near = |r: &u32| surf[region[*r as usize] as usize].dist(m.v[v]) <= m.cell();
+                off[v]
+                    && (!m.around(v).iter().any(near)
+                        || m.around(v).iter().all(|&j| m.t[j as usize].iter().all(|&w| off[w as usize])))
+            };
             // facets that the surface of their region leaves: at a vertex, unless
             // that lies on a neighbour, or by a bulge in between
             let b_off = |i: usize| {
@@ -386,11 +405,8 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                 let t = m.tri(i);
                 let far = |s: &Surface, q: V3| s.dist(q) > 3.0 * p.tol.max(s.slack);
                 let lost = |k: usize| {
-                    far(s, t[k]) && {
-                        let v = m.t[i][k] as usize;
-                        let on = &m.vt[m.vs[v] as usize..m.vs[v + 1] as usize];
-                        on.iter().all(|&j| far(&surf[region[j as usize] as usize], t[k]))
-                    }
+                    let v = m.t[i][k] as usize;
+                    off[v] && m.around(v).iter().any(|&j| m.t[j as usize].iter().any(|&w| deep(w as usize)))
                 };
                 const IN: [[f64; 3]; 7] = [
                     [0.34, 0.33, 0.33],
@@ -407,6 +423,7 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                     || s.curved() && whole && IN.iter().any(|w| s.dist(t[0] * w[0] + t[1] * w[1] + t[2] * w[2]) > bulge)
             };
             let mut out = b.out;
+            out.collapse(0.1 * p.tol);
             out.contract(3.0 * p.tol);
             out.drop_slivers(3.0 * p.tol);
             let mut size = vec![0; surf.len()];
@@ -422,6 +439,13 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                 turned[f.surface] |= out.turned(f, covered[f.surface]);
             }
             let mesh_vertex: HashMap<usize, u32> = b.vertex_of.iter().map(|(&m, &v)| (v, m)).collect();
+            // contours that no program can make a face of
+            let broken = |f: &Face| {
+                turned[f.surface] as usize
+                    + out.face_crossings(f, &surf[f.surface]).len()
+                    + out.spikes(f, &surf[f.surface], p.tol).len()
+            };
+            let broken = out.faces.par_iter().map(broken).sum();
             let mut bad: Vec<u32> = out
                 .faces
                 .par_iter()
@@ -430,10 +454,10 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                     let mut e = out.face_crossings(f, &surf[f.surface]);
                     // small cones and the like are hardly more than a guess
                     let small = surf[f.surface].kind != Freeform && size[f.surface] <= 60;
-                    // A contour a tenth of a cell beside its surface is better
-                    // than the triangles that would take its place.
-                    let (times, least) = (if small { 5.0 } else { 10.0 }, if small { 0.03 } else { 0.1 } * m.grid);
-                    let beside: Vec<f64> = exact.iter().map(|x| (times * x).max(least)).collect();
+                    // Where three surfaces meet within a cell, nobody knows
+                    // how; the triangles in place of them would be no better.
+                    let times = if small { 5.0 } else { 10.0 };
+                    let beside: Vec<f64> = exact.iter().map(|x| (times * x).max(m.cell())).collect();
                     e.extend(out.stray_edges(f, &surf[f.surface], 1.0, &beside));
                     if curved {
                         e.extend(out.touching(f, 0.25 * p.tol, 4.0 * p.tol));
@@ -443,7 +467,7 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                     for e in e {
                         // only where the edge is, not along the whole contour
                         let x = &out.edges[e];
-                        let at: Vec<V3> = (0..=8).map(|i| x.curve.at(i as f64 / 8.0)).collect();
+                        let at = x.curve.sample(8);
                         let l = at.windows(2).map(|w| (w[1] - w[0]).norm()).fold(2.0 * m.grid, f64::max);
                         let close = |v: u32| m.grid == 0.0 || at.iter().any(|&q| (m.v[v as usize] - q).norm() <= l);
                         near.extend(chains[chain_of[e]].seq.iter().copied().filter(|&v| close(v)));
@@ -463,7 +487,7 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
             );
             bad.sort_unstable();
             bad.dedup();
-            return (out, bad);
+            return (out, bad, broken);
         }
     }
 }
@@ -495,12 +519,19 @@ fn sine(q: V3, on: &[&Surface]) -> f64 {
 impl Brep {
     /// Edges that are at least `limit` away from the mesh somewhere.
     fn apart(&self, only: &dyn Fn(usize) -> bool, mesh: &Tree, limit: &[f64]) -> Vec<usize> {
-        const N: usize = 16;
         let ids: Vec<usize> = (0..self.edges.len()).filter(|&e| only(e)).collect();
-        let pts: Vec<V3> =
-            ids.iter().flat_map(|&e| (0..=N).map(move |i| self.edges[e].curve.at(i as f64 / N as f64))).collect();
-        let d = mesh.within(&pts, ids.iter().map(|&e| limit[e]).fold(0.0, f64::max));
-        ids.into_iter().zip(d.chunks(N + 1)).filter(|x| x.1.iter().any(|&d| d >= limit[x.0])).map(|x| x.0).collect()
+        self.beyond(&ids, mesh, limit, &|q| q)
+    }
+
+    /// Edges with a point that lies, changed by `foot`, at least `limit` away
+    /// from the mesh.
+    fn beyond(&self, edges: &[usize], mesh: &Tree, limit: &[f64], foot: &dyn Fn(V3) -> V3) -> Vec<usize> {
+        let lines: Vec<Vec<V3>> = edges.iter().map(|&e| self.edges[e].curve.sample(16)).collect();
+        let pts: Vec<V3> = lines.iter().flatten().map(|&q| foot(q)).collect();
+        let d = mesh.within(&pts, edges.iter().map(|&e| limit[e]).fold(0.0, f64::max));
+        let mut d = d.into_iter();
+        let mut far = |n: usize, e: usize| d.by_ref().take(n).fold(false, |f, d| f | (d >= limit[e]));
+        edges.iter().zip(&lines).filter(|x| far(x.1.len(), *x.0)).map(|x| *x.0).collect()
     }
 
     /// Whether the contour runs the wrong way round and thus encloses the
@@ -511,14 +542,11 @@ impl Brep {
         if mesh.norm() < 0.5 * area {
             return false;
         }
-        const N: usize = 16;
         let Some(o) = f.loops.iter().flatten().next().map(|x| self.edges[x.0].curve.at(0.0)) else { return false };
         let mut sum = V3([0.0; 3]);
         for &(e, fwd) in f.loops.iter().flatten() {
-            let c = &self.edges[e].curve;
-            let n = if matches!(c, Curve::Line { .. }) { 1 } else { N };
-            let at = |i: usize| c.at(i as f64 / n as f64) - o;
-            let part = (0..n).fold(V3([0.0; 3]), |s, i| s + at(i).cross(at(i + 1)) * 0.5);
+            let q = self.edges[e].curve.sample(16);
+            let part = q.windows(2).fold(V3([0.0; 3]), |s, w| s + (w[0] - o).cross(w[1] - o) * 0.5);
             sum = if fwd { sum + part } else { sum - part };
         }
         sum.dot(mesh) < 0.1 * mesh.dot(mesh)
@@ -527,13 +555,12 @@ impl Brep {
     /// Edges of a small face that come closer than `limit` to another one,
     /// further than `free` away from their common corner.
     fn touching(&self, f: &Face, limit: f64, free: f64) -> Vec<usize> {
-        const N: usize = 24;
         let edges: Vec<usize> = f.loops.iter().flatten().map(|x| x.0).collect();
         if edges.len() > 40 {
             return Vec::new();
         }
         let lines: Vec<Vec<V3>> =
-            edges.iter().map(|&e| (0..=N).map(|i| self.edges[e].curve.at(i as f64 / N as f64)).collect()).collect();
+            edges.iter().map(|&e| self.edges[e].curve.sample(24)).collect();
         let mut out = Vec::new();
         for (i, p) in lines.iter().enumerate() {
             for (j, q) in lines.iter().enumerate() {
@@ -559,25 +586,49 @@ impl Brep {
     /// Edges of a face beside which its surface is at least `limit` away from
     /// the mesh.
     fn bulging(&self, f: &Face, s: &Surface, mesh: &Tree, limit: &[f64]) -> Vec<usize> {
-        const N: usize = 16;
         let edges: Vec<usize> = f.loops.iter().flatten().map(|x| x.0).collect();
         let foot = |q: V3| {
             let (d, n) = s.eval(q);
             q - n * d
         };
-        let pts: Vec<V3> = edges
-            .iter()
-            .flat_map(|&e| (0..=N).map(move |i| foot(self.edges[e].curve.at(i as f64 / N as f64))))
-            .collect();
-        let d = mesh.within(&pts, edges.iter().map(|&e| limit[e]).fold(0.0, f64::max));
-        edges.into_iter().zip(d.chunks(N + 1)).filter(|x| x.1.iter().any(|&d| d >= limit[x.0])).map(|x| x.0).collect()
+        self.beyond(&edges, mesh, limit, &foot)
     }
 
     /// Edges of a face that leave its surface by more than `times` their
     /// precision.
     fn stray_edges(&self, f: &Face, s: &Surface, times: f64, exact: &[f64]) -> Vec<usize> {
-        let far = |e: usize| (1..8).any(|i| s.dist(self.edges[e].curve.at(i as f64 / 8.0)) > times * exact[e]);
+        let far = |e: usize| {
+            // the ends are corners, those are checked elsewhere
+            let q = self.edges[e].curve.sample(8);
+            q[1..q.len() - 1].iter().any(|&q| s.dist(q) > times * exact[e])
+        };
         f.loops.iter().flatten().map(|x| x.0).filter(|&e| far(e)).collect()
+    }
+
+    /// Joins corners in the same place.  Edges and faces in between have no
+    /// extent at all and disappear.
+    fn collapse(&mut self, tiny: f64) {
+        let mut to: Vec<usize> = (0..self.vertices.len()).collect();
+        let root = |to: &[usize], mut v: usize| {
+            while to[v] != v {
+                v = to[v];
+            }
+            v
+        };
+        let null = |c: &Curve| c.sample(8).iter().all(|&q| (q - c.at(0.0)).norm() <= tiny);
+        let gone: Vec<bool> = self.edges.iter().map(|e| null(&e.curve)).collect();
+        for (e, _) in self.edges.iter().zip(&gone).filter(|x| *x.1) {
+            let [a, b] = e.ends.map(|v| root(&to, v));
+            to[a.max(b)] = a.min(b);
+        }
+        self.edges.iter_mut().for_each(|e| e.ends = e.ends.map(|v| root(&to, v)));
+        self.faces.retain_mut(|f| {
+            // a closed surface has no contour to begin with
+            let whole = f.loops.is_empty();
+            f.loops.iter_mut().for_each(|l| l.retain(|x| !gone[x.0]));
+            f.loops.retain(|l| !l.is_empty());
+            whole || !f.loops.is_empty()
+        });
     }
 
     /// Removes edges shorter than `limit` by joining their ends.  Next to a
@@ -599,7 +650,7 @@ impl Brep {
                 continue;
             }
             let c = &self.edges[k].curve;
-            let long: f64 = (0..8).map(|i| (c.at((i + 1) as f64 / 8.0) - c.at(i as f64 / 8.0)).norm()).sum();
+            let long: f64 = c.sample(8).windows(2).map(|w| (w[1] - w[0]).norm()).sum();
             // blunt tip of a needle: the neighbours run off in the same direction,
             // or one of them turns back along the short edge
             let tip = |&(f, l): &(usize, usize)| {
@@ -1534,6 +1585,19 @@ mod tests {
         assert!(b.turned(&b.faces[0], area(12.0, -12.0)));
         // a closed surface has no vector area to compare
         assert!(!b.turned(&b.faces[0], area(100.0, -12.0)));
+    }
+
+    #[test]
+    fn faces_without_extent_disappear() {
+        let mut b = polygon(&[[0.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
+        b.collapse(1e-6);
+        assert_eq!(b.faces[0].loops[0].len(), 3);
+        let mut b = polygon(&[[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]);
+        b.collapse(1e-6);
+        assert!(b.faces.is_empty());
+        let mut b = Brep { faces: vec![Face { surface: 0, loops: Vec::new(), body: 0 }], ..Brep::default() };
+        b.collapse(1e-6);
+        assert_eq!(b.faces.len(), 1);
     }
 
     #[test]

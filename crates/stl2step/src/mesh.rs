@@ -158,9 +158,9 @@ fn weld(tri: &[[V3; 3]], eps: f64) -> (Vec<V3>, Vec<[u32; 3]>) {
 ///
 /// Some mesh generators and exporters lose triangles.  The mesh is then no
 /// boundary of a body any more.  Such a hole has very few edges and is tiny
-/// compared to the part; larger openings are left as they are, they may be
-/// meant.
-fn fill_holes(v: &[V3], t: &mut Vec<[u32; 3]>) {
+/// compared to the part or lies within one cell of the grid; larger openings
+/// are left as they are, they may be meant.
+fn fill_holes(v: &[V3], t: &mut Vec<[u32; 3]>, grid: f64) {
     const EDGES: usize = 6;
     const SIZE: f64 = 0.02;
     let adj = adjacency(t);
@@ -180,7 +180,7 @@ fn fill_holes(v: &[V3], t: &mut Vec<[u32; 3]>) {
         let p = v[i as usize];
         (V3([0, 1, 2].map(|k| lo[k].min(p[k]))), V3([0, 1, 2].map(|k| hi[k].max(p[k]))))
     });
-    let limit = SIZE * (hi - lo).norm();
+    let limit = (SIZE * (hi - lo).norm()).max(3f64.sqrt() * grid);
     let mut done: std::collections::HashSet<u32> = Default::default();
     for s in open {
         let mut lp = vec![s];
@@ -340,14 +340,15 @@ impl Mesh {
             return Err("the mesh contains no valid triangles".into());
         }
         flip_degenerate(&v, &mut t, eps);
-        fill_holes(&v, &mut t);
+        let grid = grid_width(&v, &t, eps);
+        fill_holes(&v, &mut t, grid);
         let mut adj = adjacency(&t);
         let (body, count) = orient(&mut t, &mut adj);
         orient_bodies(&v, &mut t, &mut adj, &body, count);
 
         let n = t.len();
         let mut m = Mesh {
-            grid: grid_width(&v, &t, eps),
+            grid,
             size: 0.0,
             normal: Vec::with_capacity(n),
             smooth: Vec::new(),
@@ -437,6 +438,11 @@ impl Mesh {
     /// `smooth` surfaces do not form a sharp edge.
     pub fn hidden(&self, sine: f64, smooth: f64) -> f64 {
         3f64.sqrt() * self.grid / sine.max(smooth.sin())
+    }
+
+    /// What the mesh of a grid cannot resolve: half the diagonal of a cell.
+    pub fn cell(&self) -> f64 {
+        0.5 * 3f64.sqrt() * self.grid
     }
 
     /// Triangles around a vertex.

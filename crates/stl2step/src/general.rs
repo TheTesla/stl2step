@@ -635,6 +635,77 @@ fn closed_form(s: &Surface, m: &Mesh, tris: &[u32], p: &Params) -> Option<Patch>
     })
 }
 
+/// Completes the profile of a sweep on a mesh whose vertices are exact.
+///
+/// Where the profile bends within less than a cell, triangles cut across the
+/// bend.  They are tilted too much to count as members, so the surface ends
+/// there or knows nothing about that stretch.  Their vertices lie on it all the
+/// same.  The profile is prolonged step by step, as far as vertices confirm it.
+fn complete(s: &Surface, tris: &[u32], m: &Mesh, free: &[bool], p: &Params) -> Option<Patch> {
+    if m.grid == 0.0 {
+        return None;
+    }
+    let mut best: Option<Patch> = None;
+    for _ in 0..40 {
+        let (s, tris) = best.as_ref().map_or((s, tris), |g| (&g.0, &g.1[..]));
+        let mut t = s.clone();
+        if t.profile.as_ref().is_some_and(|c| !c.closed) {
+            let c = Arc::make_mut(t.profile.as_mut().unwrap());
+            c.prolong(m.grid * stretch(s, m, tris), s.kind == Helical, s.kind == Revolution);
+        }
+        let mut own = vec![false; m.t.len()];
+        tris.iter().for_each(|&i| own[i as usize] = true);
+        let mut wide = tris.to_vec();
+        let mut k = 0;
+        while k < wide.len() {
+            for j in m.adj[wide[k] as usize] {
+                if j != NONE && free[j as usize] && !own[j as usize] {
+                    // the prolonged profile is off by less than the mesh is
+                    own[j as usize] = m.tri(j as usize).iter().all(|&q| t.dist(q) <= 0.25 * m.grid);
+                    if own[j as usize] {
+                        wide.push(j);
+                    }
+                }
+            }
+            k += 1;
+        }
+        let pts = m.points(&wide);
+        let fit = [2.0, 1.0].iter().try_for_each(|relax| {
+            t.profile = Some(Arc::new(fit_profile(&t, &pts, relax * p.tol, true, 320)?));
+            Some(())
+        });
+        // the new profile may run the other way round
+        t.sign = orientation(&t, m, tris);
+        let fits = |i: &u32| is_member(&t, m, *i as usize, p.tol, p.max_angle);
+        let more: Vec<u32> = wide.par_iter().copied().filter(fits).collect();
+        // a single row of triangles is no reason for another round
+        let done = more.len() * 200 <= tris.len() * 201 || t.profile.as_ref().is_some_and(|c| c.closed);
+        // The same smooth curve goes on with nodes about as dense as before.
+        // Around a corner it takes many more; there another surface begins.
+        let dense = |s: &Surface| {
+            s.profile.as_ref().map_or(0.0, |c| c.nodes.len() as f64 / (c.nodes[c.nodes.len() - 1].u - c.nodes[0].u))
+        };
+        if fit.is_none() || more.len() <= tris.len() || dense(&t) > 2.0 * dense(s) {
+            break;
+        }
+        best = Some((t, more));
+        if done {
+            break;
+        }
+    }
+    best
+}
+
+/// Length in the section per length along the surface: a step along the axis of
+/// a screw motion is a much longer way in the section.
+pub fn stretch(s: &Surface, m: &Mesh, tris: &[u32]) -> f64 {
+    if s.kind != Helical {
+        return 1.0;
+    }
+    let reach = m.points(tris).iter().map(|&q| s.local(q)).map(|q| q[0].hypot(q[1])).fold(0.0, f64::max);
+    (1.0 + (s.s[0] * reach).powi(2)).sqrt()
+}
+
 fn finish(seed: u32, k: Motion, tris: Vec<u32>, known: bool, m: &Mesh, free: &[bool], p: &Params) -> Option<Patch> {
     let mut s = Surface::new(k.kind, k.p, k.d);
     let mut pts = core(m, &tris);
@@ -684,6 +755,9 @@ fn finish(seed: u32, k: Motion, tris: Vec<u32>, known: bool, m: &Mesh, free: &[b
     }
     let i = precise(&stages)?;
     let (mut s, mut tris) = stages.swap_remove(i);
+    if let Some(g) = complete(&s, &tris, m, free, p) {
+        (s, tris) = g;
+    }
     // The profile is an approximation; a stretch that misses the tolerance by
     // a little would leave a gap in the surface.
     let wide = members(&s, m, seed, free, 2.0 * p.tol, p.max_angle);

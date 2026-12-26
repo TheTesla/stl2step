@@ -228,6 +228,51 @@ fn vote(q: &[[f64; 2]], tol: f64, seed: &mut u64) -> Option<Shape> {
     }
 }
 
+/// Spheres in the corners of rounded edges.
+///
+/// A ball rolling along two edges leaves two cylinders of its own radius, and
+/// where their axes meet it turns from one to the other: there its sphere is
+/// between them.  Few triangles suffice, since nothing has to be fitted.
+pub fn corners(m: &Mesh, known: &[Surface], free: &mut [bool], p: &Params) -> Vec<Patch> {
+    let rounds: Vec<&Surface> = known.iter().filter(|s| s.kind == Cylinder).collect();
+    let mut balls: Vec<Surface> = Vec::new();
+    for (i, a) in rounds.iter().enumerate() {
+        for b in &rounds[..i] {
+            let n = a.z.cross(b.z);
+            let r = 0.5 * (a.s[0] + b.s[0]);
+            // closest points of the axes; parallel ones have none
+            if (a.s[0] - b.s[0]).abs() > 2.0 * p.tol || a.sign != b.sign || n.norm() < 0.1 {
+                continue;
+            }
+            let d = b.c - a.c;
+            let q = a.c + a.z * (d.cross(b.z).dot(n) / n.norm2());
+            let o = b.c + b.z * (d.cross(a.z).dot(n) / n.norm2());
+            let c = (q + o) * 0.5;
+            if (q - o).norm() <= 2.0 * p.tol && !balls.iter().any(|s| s.sign == a.sign && (s.c - c).norm() <= 4.0 * p.tol) {
+                let mut s = Surface::new(Sphere, c, a.z);
+                (s.s, s.sign) = ([r, 0.0, 0.0], a.sign);
+                balls.push(s);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for s in balls {
+        let on: Vec<bool> = (0..m.t.len()).into_par_iter().map(|i| free[i] && is_member(&s, m, i, p.tol, p.max_angle)).collect();
+        for i in 0..m.t.len() {
+            if on[i] && free[i] {
+                let c = m.flood(i as u32, usize::MAX, |_, j| on[j]);
+                c.iter().for_each(|&j| free[j as usize] = false);
+                if c.len() >= 6 && has_evidence(&s, m, &c, p.tol) {
+                    out.push((s.clone(), c));
+                } else {
+                    c.iter().for_each(|&j| free[j as usize] = true);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Axes of the surfaces that are certain, without repetitions, the largest
 /// surface first.
 pub fn axes<'a>(surfaces: impl Iterator<Item = &'a Surface>, size: f64, most: usize) -> Vec<Surface> {
