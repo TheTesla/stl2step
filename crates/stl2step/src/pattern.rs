@@ -4,6 +4,7 @@
 //! belong together and by which rule they repeat.
 
 use crate::distance::Tree;
+use crate::linalg::solve;
 use crate::linalg::V3;
 use crate::mesh::Mesh;
 use crate::spline::{Node, Spline};
@@ -65,6 +66,27 @@ fn middle(p: &Spline<2>) -> [f64; 2] {
         y += w * (q[1] + r[1]) / 3.0;
     }
     [o[0] + x / a, o[1] + y / a]
+}
+
+/// Centre of the enclosed area, or of the circle that fits an open profile best.
+pub fn centre(c: &Spline<2>) -> [f64; 2] {
+    if c.closed {
+        return middle(c);
+    }
+    const N: usize = 400;
+    let q: Vec<[f64; 2]> = (0..=N).map(|i| c.at(i as f64 / N as f64)).collect();
+    let mean = [0, 1].map(|k| q.iter().map(|q| q[k]).sum::<f64>() / q.len() as f64);
+    // x² + y² = 2 a x + 2 b y + c
+    let (mut m, mut r) = ([0.0; 9], [0.0; 3]);
+    for q in &q {
+        let (x, y) = (q[0] - mean[0], q[1] - mean[1]);
+        let row = [2.0 * x, 2.0 * y, 1.0];
+        for i in 0..3 {
+            r[i] += row[i] * (x * x + y * y);
+            (0..3).for_each(|j| m[3 * i + j] += row[i] * row[j]);
+        }
+    }
+    if solve(&mut m, &mut r) { [mean[0] + r[0], mean[1] + r[1]] } else { mean }
 }
 
 /// Line (radius, height) in which a helical surface cuts the half plane at the

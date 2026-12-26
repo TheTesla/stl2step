@@ -162,6 +162,54 @@ the points.
 stage 250 for helical surfaces and 80 for revolutions. Each profile position
 must occur twice on average, otherwise any patch would qualify.
 
+### Iso-surface meshes
+
+`pipeline.rs`, `blend.rs`, `pair.rs`. A mesh rendered from an implicit model has
+a grid of width g. Its vertices are exact, its edges are cut off, and nothing is
+known between the vertices. These steps only run if such a grid is found.
+
+1. **Common axes and corners.** Axes known from certain surfaces are tried on
+   the remaining triangles as cylinder, cone and torus. Where the axes of three
+   equal fillets meet there is a sphere.
+2. **Sharpening.** Triangles across an edge go to the surface they are nearest
+   to, measured at the centroid and at the borders to the neighbours.
+3. **Completing.** The profile of a sweep is prolonged step by step as long as
+   vertices confirm it, up to a closed profile. The nodes may not become twice as
+   dense; that would be the sign of a corner.
+4. **Elsewhere.** A certain surface may go on behind whatever interrupts it: a
+   thread between two flats consists of separate patches. Axis and lead of a
+   sweep follow from one patch only as exactly as this one reaches, so patches
+   within 16 t, 8 t, 4 t and 2 t take part in a new fit. What gains at least a
+   quarter in other places is no guess any more and never dissolved.
+
+   Teeth, lobes and flutes repeat within one profile. The vertices of every
+   tooth lie in other places, so all of them turned on top of each other tell the
+   profile many times more precisely. The number of parts is the largest one for
+   which every turn meets the profile again; the centre follows from the
+   deviations of the turned copies.
+5. **Roundings between two surfaces.** The heights *a* and *b* over two known
+   surfaces serve as coordinates. A fillet of radius r is
+
+   > (a + r)² + (b + r)² = r²
+
+   however its edge winds through space. Each vertex therefore gives a radius,
+   r = −(a + b) + √(2ab), and the most frequent one counts. Heights over a wavy
+   profile can be meant along the radius or square to it; the measure is taken
+   for which more vertices agree on one radius within 3 %.
+
+   A rounding need not be a rolling ball. The distance l from the centre is a
+   bicubic field over the way along the edge and the angle
+   θ = atan2(b + r, a + r). The field starts with cells of 4 r and is refined by
+   0.7 while this describes more vertices, but never below the spacing of the
+   vertices. Cells that are too small meet every vertex and nothing in between, so
+   a refined field must predict a fifth of the vertices it was not told: at most
+   5 % of them, plus two standard deviations, may miss it. Up to 40 % of them may be left out, since a third surface can take
+   part at the ends. Threads repeat after their lead and closed profiles after a
+   part of a turn; all repetitions are fitted as one. If fewer than half of the
+   triangles fit, it is no rounding of this kind.
+6. **Blends around an axis** take what is left: a field over the angle around the
+   axis of a known surface and the angle around a spine that may follow a wave.
+
 ## 4 Tolerant stage
 
 `pipeline.rs`, `merge.rs`. It runs if a tolerance is given or if smooth areas of
@@ -242,6 +290,13 @@ Where the surfaces touch tangentially (normals within 14° on more than half of
 the points) the contour of the mesh is jagged and its position hardly defined.
 There it may move sideways by up to 0.6 edge lengths to become a simpler curve.
 
+A rounding ends where it touches its side. The two surfaces have the same
+tangent plane there and their intersection says nothing, but the line is known:
+the height over the side is greatest at tan(θ − θ₀) = l′/l, with θ₀ = 0 or 90°.
+Contour points go to the nearest point of that line. Its direction has no sign,
+so neighbouring points agree on one. Points where the contour runs back and forth
+are left out, unless a gap would remain.
+
 **Repair.** Contours of one face must not cross, and must not leave their
 surface by more than 8 t. Those that do are built again with less freedom:
 without smoothing, then as polyline on the intersection, then as mesh edges.
@@ -259,6 +314,11 @@ edges, or a distance of 25 t (5 t for special surfaces of up to 60 triangles). T
 triangles next to it go to a neighbour they fit within 4 t, otherwise they become
 planes, and the construction is repeated, at most five times. From the second
 time on, failing surfaces of up to 60 triangles are given up entirely.
+Taking surfaces apart does not always help, so the round with the fewest crossing
+contours counts, and among equal ones that with the fewest faces.
+
+On iso-surface meshes nothing smaller than a cell can be judged: deviations of
+the contour and strips beside all surfaces are defects only if they are wider.
 
 ## 6 Patterns
 

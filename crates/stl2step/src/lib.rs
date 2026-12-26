@@ -11,6 +11,7 @@ pub mod general;
 pub mod linalg;
 pub mod merge;
 pub mod mesh;
+pub mod pair;
 pub mod pattern;
 pub mod pipeline;
 pub mod segment;

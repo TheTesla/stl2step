@@ -1,6 +1,7 @@
 //! Surface models: signed distance, normal, initial guess and fitting.
 
 use crate::linalg::{solve, v3, Sym3, V3};
+use crate::pair::Pair;
 use crate::spline::Spline;
 use std::sync::Arc;
 
@@ -167,6 +168,9 @@ pub struct Surface {
     /// angle around the axis.
     pub profile: Option<Arc<Spline<2>>>,
     pub field: Option<Arc<HeightField>>,
+    /// Surfaces beside a blend that take the place of the spine.  Then the
+    /// parameters are the radius and the mean angle between them.
+    pub pair: Option<Arc<Pair>>,
     /// How far the vertices of the mesh are off, if that is more than the
     /// tolerance.
     pub slack: f64,
@@ -178,7 +182,7 @@ impl Surface {
     pub fn new(kind: Kind, c: V3, z: V3) -> Surface {
         let mut s = Surface {
             kind, c, x: V3::ZERO, y: V3::ZERO, z: V3::Z, s: [0.0; 3], sign: 1.0, profile: None, field: None,
-            slack: 0.0,
+            pair: None, slack: 0.0,
         };
         s.set_axis(z);
         s
@@ -204,6 +208,10 @@ impl Surface {
 
     /// Arguments of the height field.
     pub fn params(&self, p: V3) -> [f64; 2] {
+        if let Some(g) = &self.pair {
+            let q = g.coordinates(self, p);
+            return [q[0], q[1]];
+        }
         let q = self.local(p);
         if self.kind == Blend {
             let u = q[1].atan2(q[0]);
@@ -303,6 +311,9 @@ impl Surface {
     /// Signed distance and unit normal (natural side) at a point.
     #[inline]
     pub fn eval(&self, p: V3) -> (f64, V3) {
+        if let Some(g) = &self.pair {
+            return g.eval(self, p);
+        }
         let (d, n) = self.local_eval(self.local(p));
         (d, self.x * n[0] + self.y * n[1] + self.z * n[2])
     }

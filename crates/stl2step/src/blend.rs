@@ -430,6 +430,115 @@ fn field(
     if s.field.is_some() { best.0 } else { f64::INFINITY }
 }
 
+/// Field of a rounding between two surfaces: the distance from the centre over
+/// the way along the edge and the angle.
+///
+/// `own` are the vertices with their coordinates and whether they are inside of
+/// the patch.  Those on the border only support it weakly.  Vertices where
+/// another surface takes part are left out, as long as they are few.  If the
+/// rounding repeats after a `period`, all repetitions describe one together.
+/// `even`: the radius is the same everywhere.
+#[allow(clippy::too_many_arguments)]
+pub fn heights(s: Surface, own: &[(V3, [f64; 3], bool)], closed: bool, period: Option<f64>, even: bool, area: f64, tol: f64) -> Option<Surface> {
+    let r = s.s[0];
+    let range = |k: usize| own.iter().fold((f64::MAX, f64::MIN), |(l, h), q| (l.min(q.1[k]), h.max(q.1[k])));
+    let ((ulo, uhi), (vlo, vhi)) = (range(0), range(1));
+    let (pad_u, pad_v) = (0.01 * (uhi - ulo), 0.02 * (vhi - vlo));
+    let long = area / (r * (vhi - vlo)).max(1e-300);
+    let v = [vlo - pad_v, vhi - vlo + 2.0 * pad_v];
+    // no finer than the vertices
+    let least = (area / own.len().max(1) as f64).sqrt();
+    let Some(l) = period.filter(|l| closed || uhi - ulo > 1.2 * l) else {
+        let u = if closed { [-PI, 2.0 * PI] } else { [ulo - pad_u, uhi - ulo + 2.0 * pad_u] };
+        return resolved(s, own, closed, [u[0], v[0]], [u[1], v[1]], long, least, even, tol);
+    };
+    let start = if closed { -PI } else { ulo };
+    // repetitions have their vertices in different places
+    let least = if uhi - ulo > 4.0 * l { 0.5 * least } else { least };
+    let mut s = resolved(s, own, true, [start, v[0]], [l, v[1]], long * l / (uhi - ulo), least, even, tol)?;
+    // one after the other as often as needed
+    let f = s.field.take()?;
+    let row = f.cells[1] + 3;
+    let before = if closed { 0.0 } else { (pad_u / f.step[0]).ceil() };
+    let turns = (2.0 * PI / l).round() as usize;
+    let count = if closed { turns * f.cells[0] } else { ((uhi + pad_u - ulo) / f.step[0] + before).ceil() as usize };
+    let at = |i: usize| (i as i64 - before as i64).rem_euclid(f.cells[0] as i64) as usize;
+    let net = (0..count + 3).flat_map(|i| (0..row).map(move |j| (i, j))).map(|(i, j)| f.net[at(i) * row + j]).collect();
+    let origin = [f.origin[0] - before * f.step[0], f.origin[1]];
+    s.field = Some(Arc::new(HeightField { net, cells: [count, f.cells[1]], origin, step: f.step, closed, repeat: count.div_ceil(f.cells[0]) }));
+    Some(s)
+}
+
+/// The field with as few cells as possible, none smaller than `least`.
+#[allow(clippy::too_many_arguments)]
+fn resolved(mut s: Surface, own: &[(V3, [f64; 3], bool)], closed: bool, origin: [f64; 2], ext: [f64; 2], long: f64, least: f64, even: bool, tol: f64) -> Option<Surface> {
+    let r = s.s[0];
+    let count = own.iter().filter(|q| q.2).count();
+    let mut h = (4.0 * r).min(long);
+    // the finest field is no use if a coarser one leaves out as few
+    let mut best: Option<(usize, Surface)> = None;
+    loop {
+        let cells = [((long / h).ceil() as usize).max(if closed { 4 } else { 1 }), ((ext[1] * r / h).ceil() as usize).max(1)];
+        let unknowns = (cells[0] + if closed { 0 } else { 3 }) * (cells[1] + 3);
+        if h < least || 5 * unknowns > 4 * (count + 16) {
+            return best.map(|b| b.1);
+        }
+        let mut keep: Vec<bool> = vec![true; own.len()];
+        for round in 0..12 {
+            let used = || own.iter().zip(&keep).filter(|x| *x.1).map(|x| x.0);
+            let mut q: Vec<[f64; 4]> = used().map(|q| [q.1[0], q.1[1], q.1[2], if q.2 { 1.0 } else { 1e-4 }]).collect();
+            // Hardly any vertex tells where the rounding ends.  It touches its
+            // sides there, so its distance from the centre is the radius if that
+            // is the same everywhere.
+            for v in [-0.25 * PI, 0.25 * PI] {
+                if even && (origin[1]..=origin[1] + ext[1]).contains(&v) {
+                    q.extend(used().map(|q| [q.1[0], v, r, 1e-2]));
+                }
+            }
+            let pts: Vec<V3> = used().filter(|q| q.2).map(|q| q.0).collect();
+            if 10 * pts.len() < 6 * count {
+                break;
+            }
+            let e = field(&mut s, &q, &pts, closed, cells, origin, ext, tol, 1);
+            if e <= tol {
+                s.slack = e;
+                // Cells that are too small meet every vertex and nothing in
+                // between.  So the field has to predict vertices it does not know.
+                let (known, asked): (Vec<_>, Vec<_>) = q.iter().zip(used()).enumerate().partition(|x| x.0 % 5 != 0 || !x.1.1.2);
+                let mut part: Vec<[f64; 4]> = known.into_iter().map(|x| *x.1.0).collect();
+                part.extend(&q[used().count()..]);
+                let asked: Vec<V3> = asked.into_iter().map(|x| x.1.1.0).collect();
+                let mut t = s.clone();
+                field(&mut t, &part, &asked, closed, cells, origin, ext, tol, 1);
+                let missed = if t.field.is_some() { asked.iter().filter(|&&q| t.dist(q) > 2.0 * tol).count() } else { asked.len() };
+                let few = 0.05 * asked.len() as f64;
+                // two standard deviations for small samples
+                if missed as f64 > few + 2.0 * few.sqrt() {
+                    return best.map(|b| b.1);
+                }
+                let left = count - pts.len();
+                if left == 0 {
+                    return Some(s);
+                }
+                if best.as_ref().is_none_or(|b| 5 * left < 4 * b.0) {
+                    best = Some((left, s.clone()));
+                }
+                break;
+            }
+            let d: Vec<f64> = own.par_iter().map(|q| s.dist(q.0)).collect();
+            let bad = d.iter().zip(own).filter(|x| x.1.2 && *x.0 > tol).count();
+            // a few vertices far off spoil the first fits for all the others
+            if round == 2 && 10 * bad > 4 * count {
+                break;
+            }
+            let worst = d.iter().zip(own).zip(&keep).filter(|x| *x.1 && x.0.1.2).map(|x| *x.0.0).fold(0.0, f64::max);
+            let limit = tol.max(0.2 * worst);
+            keep.iter_mut().zip(&d).for_each(|(k, d)| *k = *d <= limit);
+        }
+        h *= 0.7;
+    }
+}
+
 /// Patches around the axes of known surfaces.
 pub fn blends(m: &Mesh, fac: &Facets, axes: &[Surface], free: &[bool], p: &Params) -> Vec<Patch> {
     if !p.enabled[Freeform as usize] || axes.is_empty() {

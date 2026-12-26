@@ -1,5 +1,6 @@
 //! Compact STEP (ISO 10303-21, AP214) writer without a CAD kernel.
 
+use rayon::prelude::*;
 use crate::brep::Brep;
 use crate::curve::Curve;
 use crate::linalg::{v3, V3};
@@ -266,6 +267,30 @@ impl Writer {
         self.bicubic(&net, (&ku.0, &ku.1), (&kv.0, &kv.1), [false; 2])
     }
 
+    /// Parts of the cells of a rounding, so that a cubic follows the position.
+    fn division(&self, s: &Surface) -> [usize; 2] {
+        let f = s.field.as_ref().unwrap();
+        [0, 1].map(|k| {
+            let g = |x: f64, y: f64| if k == 0 { between(s, x, y) } else { between(s, y, x) };
+            let step = f.cells[k] / 60 + 1;
+            let good = |n: usize| {
+                let h = f.step[k] / n as f64;
+                (0..f.cells[k]).step_by(step).all(|i| {
+                    [0.1, 0.5, 0.9].iter().all(|o| {
+                        let y = f.origin[1 - k] + f.step[1 - k] * f.cells[1 - k] as f64 * o;
+                        let x = f.origin[k] + f.step[k] * i as f64;
+                        let line = |x: f64| g(x, y);
+                        let (a, b) = (line(x), line(x + h));
+                        let (da, db) = (diff(&line, x, 1e-3 * f.step[k]), diff(&line, x + h, 1e-3 * f.step[k]));
+                        let mid = (a + b) * 0.5 + (da - db) * (h / 8.0);
+                        (mid - line(x + 0.5 * h)).norm() <= self.tol
+                    })
+                })
+            };
+            [1, 2, 3, 4, 6, 8].into_iter().find(|&n| good(n)).unwrap_or(12)
+        })
+    }
+
     /// Freeform surface around an axis: piecewise cubic interpolation of points
     /// and tangents.  The angles are divided until the error of the circles
     /// (fourth power of the angle / 384) is small.
@@ -274,8 +299,9 @@ impl Writer {
         let wide = s.profile.iter().flat_map(|c| &c.nodes).map(|n| n.p[0].abs()).fold(0.0, f64::max);
         let rmax = s.s[0].abs() + wide + f.net.iter().fold(0.0, |a: f64, &b| a.max(b));
         let most = (384.0 * self.tol / 3.0 / rmax).powf(0.25).min(0.8);
+        let fine = if s.pair.is_some() { self.division(s) } else { [1; 2] };
         let nodes = |k: usize| -> Vec<f64> {
-            let mut part = (f.step[k] / most).ceil().max(1.0) as usize;
+            let mut part = if s.pair.is_some() { fine[k] } else { (f.step[k] / most).ceil().max(1.0) as usize };
             if let (0, Some(c)) = (k, &s.profile) {
                 // the spine is a cubic between its own nodes
                 part = part.max((2.0 * f.step[0] / (c.nodes[1].u - c.nodes[0].u)).ceil() as usize);
@@ -290,16 +316,27 @@ impl Writer {
             let r = c[0] + l * cv;
             s.world(v3(r * cu, r * su, c[1] + l * sv))
         };
-        // derivatives of the position; the field itself is a cubic in between
-        let diff = |g: &dyn Fn(f64) -> V3, x: f64, h: f64| (g(x + h) * 8.0 - g(x - h) * 8.0 - g(x + 2.0 * h) + g(x - 2.0 * h)) / (12.0 * h);
         let (hu, hv) = (1e-3 * f.step[0], 1e-3 * f.step[1]);
         let line = |g: &dyn Fn(f64) -> V3| -> Spline<3> {
             Spline { closed: f.closed, nodes: us.iter().map(|&u| Node { p: g(u).0, t: diff(g, u, hu).0, u }).collect() }
         };
-        let lines: Vec<(Spline<3>, Spline<3>)> = vs
-            .iter()
-            .map(|&v| (line(&|u| at(u, v)), line(&|u| diff(&|v| at(u, v), v, hv))))
-            .collect();
+        let lines: Vec<(Spline<3>, Spline<3>)> = if let Some(pair) = &s.pair {
+            vs.par_iter()
+                .map(|&v| {
+                    let mut last = None;
+                    let ahead = |u: f64| {
+                        let [p, a, b] = pair.place(s, [u, v], last);
+                        last = Some(p);
+                        let twist = diff(&|v| pair.place(s, [u, v], last)[1], v, hv);
+                        (Node { p: p.0, t: a.0, u }, Node { p: b.0, t: twist.0, u })
+                    };
+                    let (p, d) = us.iter().copied().map(ahead).unzip();
+                    (Spline { closed: f.closed, nodes: p }, Spline { closed: f.closed, nodes: d })
+                })
+                .collect()
+        } else {
+            vs.iter().map(|&v| (line(&|u| at(u, v)), line(&|u| diff(&|v| at(u, v), v, hv)))).collect()
+        };
         let (_, ku, mu) = lines[0].0.bspline();
         let ctrl: Vec<(Vec<[f64; 3]>, Vec<[f64; 3]>)> = lines.iter().map(|(a, b)| (a.bspline().0, b.bspline().0)).collect();
         let mut mv = Vec::new();
@@ -428,6 +465,17 @@ impl Writer {
             .collect();
         refs(o)
     }
+}
+
+/// Point of a rounding between two surfaces.
+fn between(s: &Surface, u: f64, v: f64) -> V3 {
+    let (g, l) = (s.pair.as_ref().unwrap(), s.field.as_ref().unwrap().eval(u, v).0);
+    g.point(s, [u, v], l)
+}
+
+/// Derivative by finite differences.
+fn diff(g: &dyn Fn(f64) -> V3, x: f64, h: f64) -> V3 {
+    (g(x + h) * 8.0 - g(x - h) * 8.0 - g(x + 2.0 * h) + g(x - 2.0 * h)) / (12.0 * h)
 }
 
 /// Face name with the characteristic dimensions.

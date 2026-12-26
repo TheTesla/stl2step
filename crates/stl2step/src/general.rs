@@ -7,6 +7,7 @@ use crate::spline::{order_points, Spline};
 use crate::surface::{cubic, motion_axis, HeightField, Surface, *};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::f64::consts::PI;
 use std::sync::Arc;
 
 /// Moves points along the motion into the profile plane.
@@ -694,6 +695,167 @@ fn complete(s: &Surface, tris: &[u32], m: &Mesh, free: &[bool], p: &Params) -> O
         }
     }
     best
+}
+
+/// Fits a sweep once more together with patches elsewhere that nearly lie on it.
+///
+/// Axis and pitch follow from one patch alone only as exactly as this one
+/// reaches; on the other side of the part they are already off.
+pub fn spread(s: &Surface, m: &Mesh, own: &[u32], open: &[bool], p: &Params) -> Option<Surface> {
+    s.profile.as_ref()?;
+    let on = |s: &Surface, tol: f64| -> Vec<bool> {
+        (0..m.t.len()).into_par_iter().map(|i| open[i] && is_member(s, m, i, tol, p.max_angle)).collect()
+    };
+    let count = |s: &Surface| on(s, p.tol).iter().filter(|x| **x).count();
+    let mut most = count(s) + own.len() / 50 + 30;
+    let mut best = None;
+    let mut t = s.clone();
+    for relax in [16.0, 8.0, 4.0, 2.0] {
+        let near = on(&t, relax * p.tol);
+        let mut wide = own.to_vec();
+        for c in crate::segment::smooth_components(m, &near, p.max_angle) {
+            if c.len() >= 30 {
+                wide.extend(c);
+            }
+        }
+        if wide.len() < own.len() + 30 {
+            break;
+        }
+        let pts = core(m, &wide);
+        let few: Vec<V3> = pts.iter().copied().step_by(pts.len() / 4000 + 1).collect();
+        t.profile = Some(Arc::new(fit_profile(&t, &pts, 0.5 * relax * p.tol, true, 320)?));
+        t = aligned(t, &few, m.size, 5);
+        t.profile = Some(Arc::new(fit_profile(&t, &pts, p.tol, true, 320)?));
+        t.sign = orientation(&t, m, own);
+        let kept = own.iter().filter(|&&i| is_member(&t, m, i as usize, p.tol, p.max_angle)).count();
+        let now = count(&t);
+        if now > most && 10 * kept >= 9 * own.len() {
+            most = now;
+            best = Some(t.clone());
+        }
+    }
+    best
+}
+
+/// Turns points of a section by `k` of `n` parts around `c`.
+fn turned(q: [f64; 2], c: [f64; 2], k: usize, n: usize) -> [f64; 2] {
+    let (sn, cs) = (2.0 * PI * k as f64 / n as f64).sin_cos();
+    let (x, y) = (q[0] - c[0], q[1] - c[1]);
+    [c[0] + cs * x - sn * y, c[1] + sn * x + cs * y]
+}
+
+/// Spline through points that lie close to a known one.
+fn in_order(c: &Spline<2>, mut q: Vec<[f64; 2]>, tol: f64, most: usize) -> Option<Spline<2>> {
+    let mut at: Vec<(f64, [f64; 2])> = q.par_iter().map(|q| (c.foot(q[0], q[1]), *q)).collect();
+    at.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    q = at.into_iter().map(|a| a.1).collect();
+    // points that nearly coincide only add noise to the length
+    let long: f64 = q.windows(2).map(|w| crate::spline::dist(&w[0], &w[1])).sum();
+    let gap = (0.25 * long / q.len() as f64).max(4.0 * tol);
+    q.dedup_by(|b, a| crate::spline::dist(a, b) < gap);
+    if c.closed {
+        q.push(q[0]);
+    }
+    let n = q.len();
+    let fit = [false, true].into_iter().find_map(|rough| Spline::fit(&q, c.closed, 0.8 * tol, most, false, rough, n));
+    fit.map(|mut f| {
+        if !c.closed {
+            f.extend(false);
+        }
+        f
+    })
+}
+
+/// Describes teeth, lobes and flutes together if the profile repeats them.
+///
+/// Between two vertices nothing is known about a profile, but the vertices of
+/// every tooth lie in other places.  On top of each other they tell it many
+/// times more precisely, and the centre as well.
+pub fn repeated(s: &Surface, m: &Mesh, tris: &[u32], p: &Params) -> Option<Surface> {
+    let c = s.profile.as_ref().filter(|_| m.grid > 0.0 && matches!(s.kind, Extrusion | Helical))?;
+    let mut mid = if s.kind == Extrusion { crate::pattern::centre(c) } else { [0.0; 2] };
+    let near = 0.25 * m.grid;
+    const N: usize = 360;
+    let line: Vec<[f64; 2]> = (0..N).map(|i| c.at(i as f64 / N as f64)).collect();
+    let r: Vec<f64> = line.iter().map(|q| crate::spline::dist(q, &mid)).collect();
+    let (lo, hi) = r.iter().fold((f64::MAX, 0.0), |(a, b): (f64, f64), &r| (a.min(r), b.max(r)));
+    // a circle repeats itself any number of times
+    if hi - lo < 10.0 * p.tol {
+        return None;
+    }
+    let ends = [c.at(0.0), c.at(1.0)];
+    let fits = |n: usize| {
+        // a small turn hardly changes anything, several of them do
+        (1..n).step_by(n / 12 + 1).all(|k| {
+            let d = line.iter().map(|&q| turned(q, mid, k, n)).filter_map(|q| {
+                let d = c.distance(q[0], q[1]).0.abs();
+                // an open profile turns away beyond its ends
+                let foot = c.value(c.foot(q[0], q[1])).0;
+                let beyond = !c.closed && ends.iter().any(|e| crate::spline::dist(e, &foot) <= near);
+                (!beyond).then_some(d <= near.min(0.1 * (hi - lo)))
+            });
+            let (on, all) = d.fold((0, 0), |(on, all), x| (on + x as usize, all + 1));
+            100 * on >= 99 * all
+        })
+    };
+    let n = (if c.closed { 2 } else { 6 }..401usize).into_par_iter().rev().find_first(|&n| fits(n))?;
+    // every vertex once
+    let mut q = section(s, &m.points(tris));
+    let key = |q: &[f64; 2]| q.map(|x| (4.0 * x / p.tol).round() as i64);
+    q.sort_unstable_by_key(key);
+    q.dedup_by_key(|q| key(q));
+    let mut t = s.clone();
+    let around = |mid: [f64; 2]| -> Vec<(usize, [f64; 2])> {
+        (q.iter().flat_map(|&q| (0..n).map(move |k| (k, turned(q, mid, k, n)))))
+            .filter(|(k, q)| *k == 0 || c.distance(q[0], q[1]).0.abs() <= near)
+            .collect()
+    };
+    // the centre first, by the profile as it is known
+    const TOL: [f64; 7] = [0.0, 0.0, 0.0, 4.0, 2.0, 1.0, 1.0];
+    for (round, relax) in TOL.into_iter().enumerate() {
+        let all = around(mid);
+        if relax > 0.0 {
+            let g = in_order(t.profile.as_ref()?, all.iter().map(|x| x.1).collect(), relax * p.tol, 24 * n + 160);
+            match g {
+                Some(g) => t.profile = Some(Arc::new(g)),
+                None if round + 2 < TOL.len() => {}
+                None => return None,
+            }
+        }
+        if round + 1 == TOL.len() {
+            break;
+        }
+        if s.kind == Helical {
+            continue;
+        }
+        // moving the centre by e moves the k-th copy by (1 - turn) e
+        let f = t.profile.as_ref()?;
+        let rows: Vec<([f64; 2], f64)> = all
+            .par_iter()
+            .filter(|x| x.0 > 0)
+            .map(|(k, q)| {
+                let (d, x, y) = f.distance(q[0], q[1]);
+                let g = [x, y];
+                let (sn, cs) = (2.0 * PI * *k as f64 / n as f64).sin_cos();
+                ([g[0] * (1.0 - cs) - g[1] * sn, g[0] * sn + g[1] * (1.0 - cs)], d)
+            })
+            .filter(|x| x.1.abs() <= near)
+            .collect();
+        let (mut a, mut b) = ([0.0; 4], [0.0; 2]);
+        for (g, d) in &rows {
+            for i in 0..2 {
+                b[i] -= g[i] * d;
+                (0..2).for_each(|j| a[2 * i + j] += g[i] * g[j]);
+            }
+        }
+        if !solve(&mut a, &mut b) {
+            return None;
+        }
+        (0..2).for_each(|k| mid[k] += b[k]);
+    }
+    t.sign = orientation(&t, m, tris);
+    let count = |s: &Surface| tris.par_iter().filter(|&&i| is_member(s, m, i as usize, p.tol, p.max_angle)).count();
+    (100 * count(&t) >= 98 * count(s)).then_some(t)
 }
 
 /// Length in the section per length along the surface: a step along the axis of
@@ -1426,3 +1588,78 @@ pub fn cost(s: &Surface) -> usize {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linalg::v3;
+
+    const TEETH: f64 = 12.0;
+
+    fn tooth(u: f64) -> [f64; 2] {
+        let r = 5.0 + 0.3 * (TEETH * u).cos();
+        [2.0 + r * u.cos(), -1.0 + r * u.sin()]
+    }
+
+    /// Wall with 16 vertices per tooth, in every tooth at other places.
+    fn wall() -> (Mesh, Vec<f64>) {
+        let n = 16 * TEETH as usize;
+        let u: Vec<f64> = (0..n).map(|i| 2.0 * PI * (i as f64 + 0.35 * (7.3 * i as f64).sin()) / n as f64).collect();
+        let at = |i: usize, z: usize| {
+            let q = tooth(u[i % n]);
+            v3(q[0], q[1], 0.25 * z as f64)
+        };
+        let mut tri = Vec::new();
+        for i in 0..n {
+            for z in 0..4 {
+                let (a, b, c, d) = (at(i, z), at(i + 1, z), at(i + 1, z + 1), at(i, z + 1));
+                tri.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        let mut m = Mesh::build(&tri, 1e-6, 0.5).unwrap();
+        m.grid = 0.25;
+        (m, u)
+    }
+
+    fn worst(c: &Spline<2>) -> f64 {
+        (0..2000).map(|i| tooth(PI * i as f64 / 1000.0)).map(|q| c.distance(q[0], q[1]).0.abs()).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn repeated_teeth_are_known_better_than_a_single_one() {
+        let (m, u) = wall();
+        let mut s = Surface::new(Extrusion, V3::ZERO, v3(0.0, 0.0, 1.0));
+        let frame = s.clone();
+        let at = |q: [f64; 2]| {
+            let q = frame.local(v3(q[0], q[1], 0.0));
+            [q[0], q[1]]
+        };
+        let mut q: Vec<[f64; 2]> = u.iter().map(|&u| at(tooth(u))).collect();
+        q.push(q[0]);
+        let c = Spline::interpolate(&q, true);
+        // seen from the coordinates of the surface
+        let off = |c: &Spline<2>| {
+            let true_points = (0..2000).map(|i| at(tooth(PI * i as f64 / 1000.0)));
+            true_points.map(|q| c.distance(q[0], q[1]).0.abs()).fold(0.0, f64::max)
+        };
+        let before = off(&c);
+        s.profile = Some(Arc::new(c));
+        let tris: Vec<u32> = (0..m.t.len() as u32).collect();
+        s.sign = orientation(&s, &m, &tris);
+        let p = Params { noise: 1e-6, tol: 2e-4, loose: true, max_angle: 0.5, enabled: [true; 12] };
+        let t = repeated(&s, &m, &tris, &p).expect("teeth repeat");
+        let after = off(t.profile.as_ref().unwrap());
+        assert!(before > 1e-3 && after < p.tol, "{before} {after}");
+    }
+
+    #[test]
+    fn points_are_sorted_along_a_known_profile() {
+        let ring = |n: usize, jump: usize| (0..n).map(move |i| tooth(2.0 * PI * ((i * jump) % n) as f64 / n as f64));
+        let mut rough: Vec<[f64; 2]> = ring(144, 1).collect();
+        rough.push(rough[0]);
+        let rough = Spline::interpolate(&rough, true);
+        // neighbours in the list lie far apart on the profile
+        let c = in_order(&rough, ring(1200, 487).collect(), 1e-3, 500).unwrap();
+        assert!(c.closed && worst(&c) < 1e-3);
+    }
+}

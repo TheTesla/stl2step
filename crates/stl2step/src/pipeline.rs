@@ -6,7 +6,7 @@ use crate::linalg::V3;
 use crate::merge::{merge, Candidate};
 use crate::mesh::{Mesh, NONE};
 use crate::pattern::{self, Pattern};
-use crate::segment::{fit_patch, flatten, grow, has_evidence, segment, smooth_components, Facets, Params, Patch};
+use crate::segment::{is_member, fit_patch, flatten, grow, has_evidence, segment, smooth_components, Facets, Params, Patch};
 use crate::step::{self, describe, Extra};
 use crate::surface::{Surface, *};
 use rayon::prelude::*;
@@ -127,6 +127,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         seg.join_equal(&m, &p);
     }
     lap("swept surfaces");
+    seg.roundings(&m, &p);
     seg.sharpen(&m, &p);
     seg.blend(&mut m, &fac, &p);
     lap("sharp edges");
@@ -440,6 +441,82 @@ impl Segmentation {
             let mut free: Vec<bool> = self.region.iter().map(open).collect();
             let mut found = crate::coaxial::coaxial(m, &axes, &mut free, p);
             found.extend(crate::coaxial::corners(m, &known, &mut free, p));
+            for g in found {
+                self.put(g);
+                *self.fixed.last_mut().unwrap() = true;
+            }
+        }
+    }
+
+    /// Certain surfaces go on behind whatever interrupts them.
+    ///
+    /// A thread between two flats consists of separate patches, and the points
+    /// of the second one lie on the first one's surface.
+    fn elsewhere(&mut self, m: &Mesh, p: &Params) {
+        let size = self.sizes();
+        let sure = |r: usize| size[r] > 0 && self.surf[r].kind < Blend && (self.fixed[r] || size[r] >= 300);
+        let mut order: Vec<usize> = (0..self.surf.len()).filter(|&r| sure(r)).collect();
+        order.sort_by_key(|&r| (self.surf[r].kind >= Extrusion, !self.fixed[r], std::cmp::Reverse(size[r]), r));
+        let mut region = self.region.clone();
+        let mut open: Vec<bool> = region.iter().map(|&r| r == NONE || !self.fixed[r as usize]).collect();
+        for r in order {
+            if self.surf[r].kind >= Extrusion {
+                let own: Vec<u32> = (0..m.t.len() as u32).filter(|&i| region[i as usize] == r as u32).collect();
+                let wide = crate::general::spread(&self.surf[r], m, &own, &open, p);
+                if let Some(s) = crate::general::repeated(wide.as_ref().unwrap_or(&self.surf[r]), m, &own, p).or(wide) {
+                    // triangles on the border may belong to a rounding instead
+                    for i in own {
+                        if !is_member(&s, m, i as usize, p.tol, p.max_angle) {
+                            region[i as usize] = NONE;
+                            open[i as usize] = true;
+                        }
+                    }
+                    self.surf[r] = s;
+                }
+            }
+            let s = &self.surf[r];
+            let tol = p.tol.max(s.slack);
+            // smaller guesses give way, larger ones do not
+            let gives = |i: usize| open[i] && region[i] != r as u32 && (region[i] == NONE || 2 * size[region[i] as usize] < size[r]);
+            let on: Vec<bool> = (0..m.t.len()).into_par_iter().map(|i| gives(i) && is_member(s, m, i, tol, p.max_angle)).collect();
+            let mut seen = vec![false; m.t.len()];
+            let mut more = 0;
+            for i in 0..m.t.len() {
+                if !on[i] || seen[i] {
+                    continue;
+                }
+                let c = m.flood(i as u32, usize::MAX, |_, j| on[j]);
+                c.iter().for_each(|&j| seen[j as usize] = true);
+                if c.len() >= 30 && crate::segment::has_evidence(s, m, &c, tol) {
+                    for &j in &c {
+                        (region[j as usize], open[j as usize]) = (r as u32, false);
+                    }
+                    more += c.len();
+                }
+            }
+            // what fits in places it was not made for is no guess any more
+            self.fixed[r] |= 4 * more > size[r];
+        }
+        self.region = region;
+    }
+
+    /// Roundings along the edges between known surfaces.
+    fn roundings(&mut self, m: &Mesh, p: &Params) {
+        if m.grid == 0.0 {
+            return;
+        }
+        self.elsewhere(m, p);
+        // a rounding may be one of the sides of the next one
+        for _ in 0..2 {
+            let size = self.sizes();
+            let sure = |r: usize| self.fixed[r] || size[r] >= 300 && self.surf[r].kind < Freeform;
+            let known: Vec<(u32, Surface)> =
+                (0..self.surf.len()).filter(|&r| size[r] > 0 && sure(r)).map(|r| (r as u32, self.surf[r].clone())).collect();
+            let open: Vec<bool> = self.region.iter().map(|&r| r == NONE || !sure(r as usize)).collect();
+            let found = crate::pair::roundings(m, &known, &self.region, &open, p);
+            if found.is_empty() {
+                break;
+            }
             for g in found {
                 self.put(g);
                 *self.fixed.last_mut().unwrap() = true;

@@ -416,7 +416,7 @@ def _seeds(result, free, area):
     axes = []
     for i in np.argsort(-weight)[:40]:
         s = result.surfaces[i]
-        if weight[i] <= 0 or s.kind == "freeform":
+        if weight[i] <= 0 or s.kind in ("freeform", "blend"):
             continue
         own = np.flatnonzero(free & (region == i))
         z, c = np.array(s.axis), np.array(s.origin)

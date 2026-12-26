@@ -169,6 +169,61 @@ Profil werden deshalb abwechselnd an einer Scheibe von 3 %, dann 10 %, 30 % und
 250 bei Schraub- und 80 bei Rotationsflächen. Jede Profilposition muss im
 Mittel zweimal vorkommen, sonst wäre jeder Fleck geeignet.
 
+### Iso-Flächen-Netze
+
+`pipeline.rs`, `blend.rs`, `pair.rs`. Ein aus einem impliziten Modell berechnetes
+Netz hat ein Gitter der Weite g. Seine Ecken sind exakt, seine Kanten gekappt,
+und zwischen den Ecken ist nichts bekannt. Diese Schritte laufen nur, wenn ein
+solches Gitter gefunden wird.
+
+1. **Gemeinsame Achsen und Ecken.** Achsen sicherer Flächen werden an den übrigen
+   Dreiecken als Zylinder, Kegel und Torus versucht. Wo sich die Achsen dreier
+   gleicher Verrundungen treffen, liegt eine Kugel.
+2. **Schärfen.** Dreiecke über einer Kante gehen an die nächstgelegene Fläche,
+   gemessen am Schwerpunkt und an den Grenzen zu den Nachbarn.
+3. **Vervollständigen.** Das Profil einer Bewegungsfläche wird schrittweise
+   verlängert, solange Ecken es bestätigen, bis zum geschlossenen Profil. Die
+   Knoten dürfen dabei nicht doppelt so dicht werden; das wäre das Zeichen einer
+   Ecke.
+4. **Andernorts.** Eine sichere Fläche kann hinter dem weitergehen, was sie
+   unterbricht: Ein Gewinde zwischen zwei Schlüsselflächen besteht aus getrennten
+   Gebieten. Achse und Steigung folgen aus einem Gebiet nur so genau, wie es
+   reicht. Deshalb nehmen Gebiete innerhalb von 16 t, 8 t, 4 t und 2 t an einer
+   neuen Anpassung teil. Was an anderen Stellen mindestens ein Viertel
+   hinzugewinnt, ist keine Vermutung mehr und wird nie aufgelöst.
+
+   Zähne, Wellen und Nuten wiederholen sich innerhalb eines Profils. Die Ecken
+   jedes Zahns liegen an anderen Stellen; aufeinandergedreht beschreiben sie das
+   Profil gemeinsam um ein Vielfaches genauer. Die Teilezahl ist die größte, bei
+   der jede Drehung wieder auf das Profil trifft; die Mitte folgt aus den
+   Abweichungen der gedrehten Kopien.
+5. **Verrundungen zwischen zwei Flächen.** Die Höhen *a* und *b* über zwei
+   bekannten Flächen dienen als Koordinaten. Eine Verrundung mit dem Radius r ist
+
+   > (a + r)² + (b + r)² = r²
+
+   wie auch immer sich ihre Kante durch den Raum windet. Jede Ecke liefert daher
+   einen Radius, r = −(a + b) + √(2ab), und der häufigste gilt. Höhen über einem
+   gewellten Profil können entlang des Radius oder senkrecht zum Profil gemeint
+   sein; genommen wird das Maß, bei dem sich mehr Ecken innerhalb von 3 % auf
+   einen Radius einigen.
+
+   Eine Verrundung muss keine rollende Kugel sein. Der Abstand l vom Mittelpunkt
+   ist ein bikubisches Feld über dem Weg entlang der Kante und dem Winkel
+   θ = atan2(b + r, a + r). Das Feld beginnt mit Zellen von 4 r und wird um 0,7
+   verfeinert, solange das mehr Ecken beschreibt, aber nie unter den Abstand der
+   Ecken. Zu kleine Zellen treffen jede Ecke und dazwischen nichts. Ein
+   verfeinertes Feld muss daher ein Fünftel der Ecken vorhersagen, die es nicht
+   kennt: Höchstens 5 % davon, zuzüglich zweier Standardabweichungen, dürfen es
+   verfehlen. Bis zu 40 % dürfen entfallen, denn an den Enden kann eine dritte Fläche
+   mitwirken. Gewinde wiederholen sich nach ihrer Steigung, geschlossene Profile
+   nach einem Teil einer Umdrehung; alle Wiederholungen werden gemeinsam
+   angepasst. Passt weniger als die Hälfte der Dreiecke, ist es keine solche
+   Verrundung.
+6. **Übergänge um eine Achse** nehmen den Rest: ein Feld über dem Winkel um die
+   Achse einer bekannten Fläche und dem Winkel um eine Leitlinie, die einer Welle
+   folgen darf.
+
 ## 4 Tolerante Stufe
 
 `pipeline.rs`, `merge.rs`. Sie läuft, wenn eine Toleranz angegeben ist oder glatte
@@ -254,6 +309,14 @@ Punkte innerhalb 14°), ist die Kontur des Netzes gezackt und ihre Lage kaum
 bestimmt. Dort darf sie seitlich bis zu 0,6 Kantenlängen wandern, um eine
 einfachere Kurve zu werden.
 
+Eine Verrundung endet, wo sie ihre Seitenfläche berührt. Beide Flächen haben dort
+dieselbe Tangentialebene, ihr Schnitt sagt also nichts, aber die Linie ist
+bekannt: Die Höhe über der Seitenfläche ist am größten bei tan(θ − θ₀) = l′/l mit
+θ₀ = 0 oder 90°. Konturpunkte wandern auf den nächsten Punkt dieser Linie. Ihre
+Richtung hat kein Vorzeichen, deshalb einigen sich benachbarte Punkte auf eines.
+Punkte, an denen die Kontur hin und her läuft, entfallen, sofern dabei keine
+Lücke entsteht.
+
 **Reparatur.** Konturen einer Fläche dürfen sich nicht kreuzen und ihre Fläche
 nicht um mehr als 8 t verlassen. Andernfalls werden sie mit weniger Freiheit neu
 gebaut: ohne Glättung, dann als Polygonzug auf dem Schnitt, dann als Netzkanten.
@@ -273,6 +336,12 @@ bis 60 Dreiecke). Die angrenzenden Dreiecke gehen an einen Nachbarn, auf den sie
 innerhalb 4 t passen, sonst werden sie Ebenen, und der Aufbau beginnt erneut,
 höchstens fünfmal. Ab dem zweiten Mal werden scheiternde Flächen bis 60 Dreiecke
 ganz aufgegeben.
+Das Zerlegen hilft nicht immer. Deshalb zählt die Runde mit den wenigsten
+Kreuzungen, unter gleichen die mit den wenigsten Flächen.
+
+Auf Iso-Flächen-Netzen lässt sich nichts beurteilen, was kleiner ist als eine
+Zelle: Abweichungen der Kontur und Streifen neben allen Flächen sind nur dann
+Fehler, wenn sie breiter sind.
 
 ## 6 Muster
 

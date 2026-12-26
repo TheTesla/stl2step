@@ -81,15 +81,18 @@ pub fn project(p: V3, on: &[&Surface], noise: f64) -> (V3, f64) {
     best
 }
 
+/// Distance of a point from a line segment.
+fn off(q: V3, line: &[V3]) -> f64 {
+    let d = line[1] - line[0];
+    let s = ((q - line[0]).dot(d) / d.norm2().max(1e-300)).clamp(0.0, 1.0);
+    (line[0] + d * s - q).norm()
+}
+
 /// Does the curve stay close to the polyline it was fitted to?
 fn follows(c: &Curve, pts: &[V3], tol: f64) -> bool {
     (0..=4 * pts.len()).all(|i| {
         let q = c.at(i as f64 / (4 * pts.len()) as f64);
-        pts.windows(2).any(|w| {
-            let d = w[1] - w[0];
-            let s = ((q - w[0]).dot(d) / d.norm2().max(1e-300)).clamp(0.0, 1.0);
-            (w[0] + d * s - q).norm() <= tol
-        })
+        pts.windows(2).any(|w| off(q, w) <= tol)
     })
 }
 
@@ -1052,6 +1055,9 @@ impl<'a> Builder<'a> {
 
     /// Point on the line of contact of surfaces that are known exactly.
     fn touched(&self, p: V3, on: &[&Surface]) -> Option<V3> {
+        if let Some((q, _)) = self.border(p, on) {
+            return Some(q);
+        }
         // normals of fitted fields are not exact enough to compare
         if self.m.grid == 0.0 || on.iter().any(|s| matches!(s.kind, Blend | Freeform)) {
             return None;
@@ -1060,12 +1066,52 @@ impl<'a> Builder<'a> {
         ((q - p).norm() <= 2.0 * self.m.grid).then_some(q)
     }
 
+    /// Point on the border between a rounding and the surface it leads to, in a
+    /// corner also on the third one; with the direction of the border.
+    fn border(&self, p: V3, on: &[&Surface]) -> Option<(V3, V3)> {
+        if self.m.grid == 0.0 || !(2..=3).contains(&on.len()) {
+            return None;
+        }
+        let tol = 4.0 * self.tol_on(on);
+        let mut best: Option<(V3, V3)> = None;
+        for (i, s) in on.iter().enumerate() {
+            let Some(pair) = &s.pair else { continue };
+            for (j, next) in on.iter().enumerate().filter(|x| x.0 != i) {
+                let Some((mut q, mut t)) = pair.border(s, p, next, tol) else { continue };
+                if let Some(third) = (0..on.len()).find(|k| *k != i && *k != j).map(|k| on[k]) {
+                    // along the border to the third surface
+                    for _ in 0..12 {
+                        let (d, n) = third.eval(q);
+                        let slope = n.dot(t);
+                        if d.abs() <= 0.1 * tol || slope.abs() < 0.05 {
+                            break;
+                        }
+                        let step = (-d / slope).clamp(-self.m.grid, self.m.grid);
+                        let Some(next) = pair.border(s, q + t * step, next, tol) else { break };
+                        (q, t) = next;
+                    }
+                    if third.dist(q) > tol {
+                        continue;
+                    }
+                }
+                let far = (q - p).norm();
+                if far <= 2.0 * self.m.grid && best.as_ref().is_none_or(|b| far < (b.0 - p).norm()) {
+                    best = Some((q, t));
+                }
+            }
+        }
+        best
+    }
+
     /// Direction of the contour at a point on it.
     fn along(&self, p: V3, a: &Surface, b: &Surface) -> Option<V3> {
         let n = a.eval(p).1;
         let t = n.cross(b.eval(p).1);
         if t.norm() >= 0.2 {
             return Some(t.unit());
+        }
+        if let Some((_, t)) = self.border(p, &[a, b]) {
+            return Some(t);
         }
         self.touched(p, &[a, b]).filter(|q| (*q - p).norm() <= 10.0 * self.tol_on(&[a, b]))?;
         contact(p, a, b, 0.02 * self.m.grid).map(|c| n.cross(c.1).unit())
@@ -1229,12 +1275,11 @@ impl<'a> Builder<'a> {
     fn advancing(&self, pts: &[V3], on: &[&Surface]) -> Option<Vec<V3>> {
         let [a, b] = on else { return None };
         let mut along: Vec<V3> = pts.iter().map(|&p| self.along(p, a, b)).collect::<Option<_>>()?;
-        if a.eval(pts[0]).1.cross(b.eval(pts[0]).1).norm() < 0.2 {
-            // the line of contact has no sign of its own
-            for i in 1..along.len() {
-                if along[i].dot(along[i - 1]) < 0.0 {
-                    along[i] = -along[i];
-                }
+        // a line of contact has no sign of its own
+        let touch: Vec<bool> = pts.iter().map(|&p| a.eval(p).1.cross(b.eval(p).1).norm() < 0.2).collect();
+        for i in 1..along.len() {
+            if (touch[i] || touch[i - 1]) && along[i].dot(along[i - 1]) < 0.0 {
+                along[i] = -along[i];
             }
         }
         let total: f64 = pts.windows(2).zip(&along).map(|(w, t)| (w[1] - w[0]).dot(*t)).sum();
@@ -1251,7 +1296,11 @@ impl<'a> Builder<'a> {
             keep.pop();
         }
         keep.push(last);
-        Some(keep.into_iter().map(|i| pts[i]).collect())
+        // Points may be left out where the contour runs back and forth, but
+        // the rest must not have a gap: there the direction was misjudged.
+        let wide = pts.windows(2).map(|w| (w[1] - w[0]).norm()).fold(2.0 * self.m.grid, f64::max);
+        let near = |w: &[usize]| (pts[w[1]] - pts[w[0]]).norm() <= 1.5 * wide;
+        keep.windows(2).all(near).then(|| keep.iter().map(|&i| pts[i]).collect())
     }
 
     /// One cubic from point to point, with the exact direction of the
@@ -1544,6 +1593,30 @@ mod tests {
             faces: vec![Face { surface: 0, loops: vec![(0..n).map(|i| (i, true)).collect()], body: 0 }],
             vertices: v,
         }
+    }
+
+    #[test]
+    fn line_of_contact_keeps_its_points() {
+        // a cylinder lying on a plane
+        let tri: Vec<[V3; 3]> = (0..4).map(|i| [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|q| V3([q[0] + 3.0 * i as f64, q[1], 0.0]))).collect();
+        let mut m = Mesh::build(&tri, 1e-6, 0.5).unwrap();
+        m.grid = 0.2;
+        let p = Params { noise: 1e-6, tol: 1e-3, loose: true, max_angle: 0.5, enabled: [true; 12] };
+        let floor = Surface::new(Plane, V3::ZERO, V3([0.0, 0.0, 1.0]));
+        let mut roll = Surface::new(Cylinder, V3([0.0, 0.0, 2.0]), V3([1.0, 0.0, 0.0]));
+        roll.s[0] = 2.0;
+        let on = [&floor, &roll];
+        let b = Builder::new(&m, &[], &[], &p);
+        let line: Vec<V3> = (0..40).map(|i| V3([0.2 * i as f64, 0.0, 0.0])).collect();
+        let kept = b.advancing(&line, &on).expect("the line of contact has a direction");
+        assert_eq!(kept.len(), line.len());
+        // one step back is left out, the rest has no gap
+        let mut back = line.clone();
+        back[20] = V3([3.5, 0.0, 0.0]);
+        assert_eq!(b.advancing(&back, &on).unwrap().len(), line.len() - 1);
+        // out and back again: nothing would remain in between
+        let far: Vec<V3> = line.iter().chain(line[..5].iter().rev()).copied().collect();
+        assert!(b.advancing(&far, &on).is_none_or(|q| q.windows(2).all(|w| (w[1] - w[0]).norm() < 0.7)));
     }
 
     #[test]
