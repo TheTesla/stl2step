@@ -636,6 +636,42 @@ fn closed_form(s: &Surface, m: &Mesh, tris: &[u32], p: &Params) -> Option<Patch>
     })
 }
 
+/// Triangles connected with `tris` beside the profile of a sweep.
+///
+/// Where it is known already they have to lie on it: a rounding leads away from
+/// the surface so slowly that its first triangles must not have a say there.
+/// Elsewhere it is off by less than the mesh is.
+fn beside(t: &Surface, known: &[u32], tris: &[u32], m: &Mesh, free: &[bool], p: &Params) -> Option<Vec<u32>> {
+    let c = t.profile.as_ref()?;
+    let (from, long) = (c.nodes[0].u, c.nodes[c.nodes.len() - 1].u - c.nodes[0].u);
+    let bins = (2.0 * long / (m.grid * stretch(t, m, tris))).ceil().clamp(1.0, 1e5) as usize;
+    let bin = |q: &[f64; 2]| (((c.foot(q[0], q[1]) - from) / long * bins as f64) as usize).min(bins - 1);
+    let mut told = vec![0; bins];
+    let on: Vec<V3> = m.points(known).into_iter().filter(|&q| t.dist(q) <= p.tol).collect();
+    let at: Vec<usize> = section(t, &on).par_iter().map(bin).collect();
+    at.into_iter().for_each(|b| told[b] += 1);
+    let near = |q: V3| {
+        let d = t.dist(q);
+        d <= 2.0 * p.tol || d <= 0.25 * m.grid && told[bin(&section(t, &[q])[0])] < 3
+    };
+    let mut own = vec![false; m.t.len()];
+    tris.iter().for_each(|&i| own[i as usize] = true);
+    let mut wide = tris.to_vec();
+    let mut k = 0;
+    while k < wide.len() {
+        for j in m.adj[wide[k] as usize] {
+            if j != NONE && free[j as usize] && !own[j as usize] {
+                own[j as usize] = m.tri(j as usize).iter().all(|&q| near(q));
+                if own[j as usize] {
+                    wide.push(j);
+                }
+            }
+        }
+        k += 1;
+    }
+    Some(wide)
+}
+
 /// Completes the profile of a sweep on a mesh whose vertices are exact.
 ///
 /// Where the profile bends within less than a cell, triangles cut across the
@@ -654,39 +690,36 @@ fn complete(s: &Surface, tris: &[u32], m: &Mesh, free: &[bool], p: &Params) -> O
             let c = Arc::make_mut(t.profile.as_mut().unwrap());
             c.prolong(m.grid * stretch(s, m, tris), s.kind == Helical, s.kind == Revolution);
         }
-        let mut own = vec![false; m.t.len()];
-        tris.iter().for_each(|&i| own[i as usize] = true);
-        let mut wide = tris.to_vec();
-        let mut k = 0;
-        while k < wide.len() {
-            for j in m.adj[wide[k] as usize] {
-                if j != NONE && free[j as usize] && !own[j as usize] {
-                    // the prolonged profile is off by less than the mesh is
-                    own[j as usize] = m.tri(j as usize).iter().all(|&q| t.dist(q) <= 0.25 * m.grid);
-                    if own[j as usize] {
-                        wide.push(j);
-                    }
-                }
+        // A profile that has just been closed cuts across what lay between its
+        // ends; there it is fitted again with the vertices found beside it.
+        let (mut wide, mut fit) = (tris.to_vec(), None);
+        for _ in 0..4 {
+            let old = wide.len();
+            wide = beside(&t, &wide, tris, m, free, p)?;
+            let pts = m.points(&wide);
+            fit = [2.0, 1.0].iter().try_for_each(|relax| {
+                t.profile = Some(Arc::new(fit_profile(&t, &pts, relax * p.tol, true, 320)?));
+                Some(())
+            });
+            let closed = t.profile.as_ref().is_some_and(|c| c.closed) && s.profile.as_ref().is_some_and(|c| !c.closed);
+            if fit.is_none() || !closed || wide.len() == old {
+                break;
             }
-            k += 1;
         }
-        let pts = m.points(&wide);
-        let fit = [2.0, 1.0].iter().try_for_each(|relax| {
-            t.profile = Some(Arc::new(fit_profile(&t, &pts, relax * p.tol, true, 320)?));
-            Some(())
-        });
         // the new profile may run the other way round
         t.sign = orientation(&t, m, tris);
         let fits = |i: &u32| is_member(&t, m, *i as usize, p.tol, p.max_angle);
         let more: Vec<u32> = wide.par_iter().copied().filter(fits).collect();
+        // slivers came along without being members, they do not count
+        let had = tris.par_iter().filter(|&&i| is_member(s, m, i as usize, p.tol, p.max_angle)).count();
         // a single row of triangles is no reason for another round
-        let done = more.len() * 200 <= tris.len() * 201 || t.profile.as_ref().is_some_and(|c| c.closed);
+        let done = more.len() * 200 <= had * 201 || t.profile.as_ref().is_some_and(|c| c.closed);
         // The same smooth curve goes on with nodes about as dense as before.
         // Around a corner it takes many more; there another surface begins.
         let dense = |s: &Surface| {
             s.profile.as_ref().map_or(0.0, |c| c.nodes.len() as f64 / (c.nodes[c.nodes.len() - 1].u - c.nodes[0].u))
         };
-        if fit.is_none() || more.len() <= tris.len() || dense(&t) > 2.0 * dense(s) {
+        if fit.is_none() || more.len() <= had || dense(&t) > 2.0 * dense(s) {
             break;
         }
         best = Some((t, more));

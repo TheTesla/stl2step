@@ -511,9 +511,12 @@ fn resolved(mut s: Surface, own: &[(V3, [f64; 3], bool)], closed: bool, origin: 
                 let mut t = s.clone();
                 field(&mut t, &part, &asked, closed, cells, origin, ext, tol, 1);
                 let missed = if t.field.is_some() { asked.iter().filter(|&&q| t.dist(q) > 2.0 * tol).count() } else { asked.len() };
+                // A refinement has to be justified, with two standard deviations
+                // for small samples.  The first field has no better one to be
+                // compared with; there the majority counts.
                 let few = 0.05 * asked.len() as f64;
-                // two standard deviations for small samples
-                if missed as f64 > few + 2.0 * few.sqrt() {
+                let limit = if best.is_some() { few + 2.0 * few.sqrt() } else { 0.5 * asked.len() as f64 };
+                if missed as f64 > limit {
                     return best.map(|b| b.1);
                 }
                 let left = count - pts.len();

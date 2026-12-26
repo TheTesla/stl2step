@@ -88,6 +88,10 @@ fn off(q: V3, line: &[V3]) -> f64 {
     (line[0] + d * s - q).norm()
 }
 
+fn length(q: &[V3]) -> f64 {
+    q.windows(2).map(|w| (w[1] - w[0]).norm()).sum()
+}
+
 /// Does the curve stay close to the polyline it was fitted to?
 fn follows(c: &Curve, pts: &[V3], tol: f64) -> bool {
     (0..=4 * pts.len()).all(|i| {
@@ -460,7 +464,10 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                     // Where three surfaces meet within a cell, nobody knows
                     // how; the triangles in place of them would be no better.
                     let times = if small { 5.0 } else { 10.0 };
-                    let beside: Vec<f64> = exact.iter().map(|x| (times * x).max(m.cell())).collect();
+                    // Neither may the contour of a crumb be off as far as this is wide.
+                    let round: f64 = f.loops.iter().flatten().map(|x| out.edges[x.0].curve.sample(4)).map(|q| length(&q)).sum();
+                    let width = if curved && size[f.surface] <= 60 { 0.5 * covered[f.surface].0 / round.max(1e-300) } else { f64::INFINITY };
+                    let beside: Vec<f64> = exact.iter().map(|x| (times * x).max(m.cell()).min(width.max(2.0 * p.tol))).collect();
                     e.extend(out.stray_edges(f, &surf[f.surface], 1.0, &beside));
                     if curved {
                         e.extend(out.touching(f, 0.25 * p.tol, 4.0 * p.tol));

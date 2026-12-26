@@ -175,7 +175,10 @@ known between the vertices. These steps only run if such a grid is found.
    to, measured at the centroid and at the borders to the neighbours.
 3. **Completing.** The profile of a sweep is prolonged step by step as long as
    vertices confirm it, up to a closed profile. The nodes may not become twice as
-   dense; that would be the sign of a corner.
+   dense; that would be the sign of a corner. New vertices may be a quarter of a
+   cell beside the prolonged profile, but only where nothing is known yet:
+   elsewhere they would be those of a rounding that leads away tangentially. A
+   profile that has just closed cuts across the gap and is fitted again there.
 4. **Elsewhere.** A certain surface may go on behind whatever interrupts it: a
    thread between two flats consists of separate patches. Axis and lead of a
    sweep follow from one patch only as exactly as this one reaches, so patches
@@ -203,7 +206,8 @@ known between the vertices. These steps only run if such a grid is found.
    0.7 while this describes more vertices, but never below the spacing of the
    vertices. Cells that are too small meet every vertex and nothing in between, so
    a refined field must predict a fifth of the vertices it was not told: at most
-   5 % of them, plus two standard deviations, may miss it. Up to 40 % of them may be left out, since a third surface can take
+   5 % of them, plus two standard deviations, may miss it. The first field, which
+   has no coarser one to be compared with, needs the majority. Up to 40 % of them may be left out, since a third surface can take
    part at the ends. Threads repeat after their lead and closed profiles after a
    part of a turn; all repetitions are fitted as one. If fewer than half of the
    triangles fit, it is no rounding of this kind.
@@ -319,6 +323,8 @@ contours counts, and among equal ones that with the fewest faces.
 
 On iso-surface meshes nothing smaller than a cell can be judged: deviations of
 the contour and strips beside all surfaces are defects only if they are wider.
+For crumbs of up to 60 triangles the limit is also half the ratio of area and
+circumference, about a quarter of their width.
 
 ## 6 Patterns
 

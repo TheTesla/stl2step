@@ -462,6 +462,9 @@ impl Segmentation {
         for r in order {
             if self.surf[r].kind >= Extrusion {
                 let own: Vec<u32> = (0..m.t.len() as u32).filter(|&i| region[i as usize] == r as u32).collect();
+                if own.is_empty() {
+                    continue; // a larger surface has taken all of it
+                }
                 let wide = crate::general::spread(&self.surf[r], m, &own, &open, p);
                 if let Some(s) = crate::general::repeated(wide.as_ref().unwrap_or(&self.surf[r]), m, &own, p).or(wide) {
                     // triangles on the border may belong to a rounding instead

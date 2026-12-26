@@ -267,27 +267,56 @@ impl Writer {
         self.bicubic(&net, (&ku.0, &ku.1), (&kv.0, &kv.1), [false; 2])
     }
 
-    /// Parts of the cells of a rounding, so that a cubic follows the position.
-    fn division(&self, s: &Surface) -> [usize; 2] {
+    /// Nodes in both directions of a rounding, only as dense as cubics between
+    /// them need to follow it.  A narrow bend in one place does not divide the
+    /// others.
+    fn division(&self, s: &Surface) -> [Vec<f64>; 2] {
         let f = s.field.as_ref().unwrap();
         [0, 1].map(|k| {
-            let g = |x: f64, y: f64| if k == 0 { between(s, x, y) } else { between(s, y, x) };
-            let step = f.cells[k] / 60 + 1;
-            let good = |n: usize| {
-                let h = f.step[k] / n as f64;
-                (0..f.cells[k]).step_by(step).all(|i| {
-                    [0.1, 0.5, 0.9].iter().all(|o| {
-                        let y = f.origin[1 - k] + f.step[1 - k] * f.cells[1 - k] as f64 * o;
-                        let x = f.origin[k] + f.step[k] * i as f64;
-                        let line = |x: f64| g(x, y);
-                        let (a, b) = (line(x), line(x + h));
-                        let (da, db) = (diff(&line, x, 1e-3 * f.step[k]), diff(&line, x + h, 1e-3 * f.step[k]));
-                        let mid = (a + b) * 0.5 + (da - db) * (h / 8.0);
-                        (mid - line(x + 0.5 * h)).norm() <= self.tol
+            let o = 1 - k;
+            let across: Vec<f64> = (0..f.cells[o])
+                .step_by(f.cells[o] / 40 + 1)
+                .map(|i| f.origin[o] + f.step[o] * (i as f64 + 0.5))
+                .chain([f.origin[o], f.origin[o] + f.step[o] * f.cells[o] as f64])
+                .collect();
+            let at = |x: f64, y: f64| if k == 0 { between(s, x, y) } else { between(s, y, x) };
+            let step = 1e-3 * f.step[k];
+            let end = |x: f64| -> Vec<(V3, V3)> { across.iter().map(|&y| (at(x, y), diff(&|x| at(x, y), x, step))).collect() };
+            let good = |a: f64, b: f64, p: &[(V3, V3)], q: &[(V3, V3)]| {
+                let h = b - a;
+                p.iter().zip(q).zip(&across).all(|((p, q), &y)| {
+                    [0.25f64, 0.5, 0.75].iter().all(|&x| {
+                        let (l, w) = (1.0 - x, x * (1.0 - x));
+                        let cubic = p.0 * (l * l * (1.0 + 2.0 * x)) + q.0 * (x * x * (1.0 + 2.0 * l)) + (p.1 * l - q.1 * x) * (w * h);
+                        (cubic - at(a + h * x, y)).norm() <= self.tol
                     })
                 })
             };
-            [1, 2, 3, 4, 6, 8].into_iter().find(|&n| good(n)).unwrap_or(12)
+            // pieces of some cells, halved down to a sixteenth of a cell
+            let n = f.cells[k].div_ceil(8);
+            let start = |i: usize| f.origin[k] + f.step[k] * (f.cells[k] * i) as f64 / n as f64;
+            let mut nodes: Vec<f64> = (0..n)
+                .into_par_iter()
+                .flat_map_iter(|i| {
+                    let (a, b) = (start(i), start(i + 1));
+                    let mut todo = vec![(b, end(b))];
+                    let mut from = (a, end(a));
+                    let mut out = Vec::new();
+                    while let Some((b, q)) = todo.pop() {
+                        if b - from.0 > 0.07 * f.step[k] && !good(from.0, b, &from.1, &q) {
+                            let mid = 0.5 * (from.0 + b);
+                            todo.push((b, q));
+                            todo.push((mid, end(mid)));
+                        } else {
+                            out.push(from.0);
+                            from = (b, q);
+                        }
+                    }
+                    out
+                })
+                .collect();
+            nodes.push(start(n));
+            nodes
         })
     }
 
@@ -299,9 +328,8 @@ impl Writer {
         let wide = s.profile.iter().flat_map(|c| &c.nodes).map(|n| n.p[0].abs()).fold(0.0, f64::max);
         let rmax = s.s[0].abs() + wide + f.net.iter().fold(0.0, |a: f64, &b| a.max(b));
         let most = (384.0 * self.tol / 3.0 / rmax).powf(0.25).min(0.8);
-        let fine = if s.pair.is_some() { self.division(s) } else { [1; 2] };
         let nodes = |k: usize| -> Vec<f64> {
-            let mut part = if s.pair.is_some() { fine[k] } else { (f.step[k] / most).ceil().max(1.0) as usize };
+            let mut part = (f.step[k] / most).ceil().max(1.0) as usize;
             if let (0, Some(c)) = (k, &s.profile) {
                 // the spine is a cubic between its own nodes
                 part = part.max((2.0 * f.step[0] / (c.nodes[1].u - c.nodes[0].u)).ceil() as usize);
@@ -309,7 +337,7 @@ impl Writer {
             let n = f.cells[k] * part;
             (0..=n).map(|i| f.origin[k] + f.step[k] * i as f64 / part as f64).collect()
         };
-        let (us, vs) = (nodes(0), nodes(1));
+        let [us, vs] = if s.pair.is_some() { self.division(s) } else { [nodes(0), nodes(1)] };
         let at = |u: f64, v: f64| {
             let (l, (su, cu), (sv, cv)) = (f.eval(u, v).0, u.sin_cos(), (v + s.s[1]).sin_cos());
             let c = s.spine(u).0;

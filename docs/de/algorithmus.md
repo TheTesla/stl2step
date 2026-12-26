@@ -184,7 +184,10 @@ solches Gitter gefunden wird.
 3. **Vervollständigen.** Das Profil einer Bewegungsfläche wird schrittweise
    verlängert, solange Ecken es bestätigen, bis zum geschlossenen Profil. Die
    Knoten dürfen dabei nicht doppelt so dicht werden; das wäre das Zeichen einer
-   Ecke.
+   Ecke. Neue Ecken dürfen eine Viertelzelle neben dem verlängerten Profil liegen,
+   aber nur, wo noch nichts bekannt ist: Anderswo gehörten sie zu einer
+   Verrundung, die tangential wegführt. Ein eben geschlossenes Profil kürzt über
+   die Lücke ab und wird dort noch einmal angepasst.
 4. **Andernorts.** Eine sichere Fläche kann hinter dem weitergehen, was sie
    unterbricht: Ein Gewinde zwischen zwei Schlüsselflächen besteht aus getrennten
    Gebieten. Achse und Steigung folgen aus einem Gebiet nur so genau, wie es
@@ -215,7 +218,7 @@ solches Gitter gefunden wird.
    Ecken. Zu kleine Zellen treffen jede Ecke und dazwischen nichts. Ein
    verfeinertes Feld muss daher ein Fünftel der Ecken vorhersagen, die es nicht
    kennt: Höchstens 5 % davon, zuzüglich zweier Standardabweichungen, dürfen es
-   verfehlen. Bis zu 40 % dürfen entfallen, denn an den Enden kann eine dritte Fläche
+   verfehlen. Dem ersten Feld, zu dem es kein gröberes gibt, genügt die Mehrheit. Bis zu 40 % dürfen entfallen, denn an den Enden kann eine dritte Fläche
    mitwirken. Gewinde wiederholen sich nach ihrer Steigung, geschlossene Profile
    nach einem Teil einer Umdrehung; alle Wiederholungen werden gemeinsam
    angepasst. Passt weniger als die Hälfte der Dreiecke, ist es keine solche
@@ -341,7 +344,8 @@ Kreuzungen, unter gleichen die mit den wenigsten Flächen.
 
 Auf Iso-Flächen-Netzen lässt sich nichts beurteilen, was kleiner ist als eine
 Zelle: Abweichungen der Kontur und Streifen neben allen Flächen sind nur dann
-Fehler, wenn sie breiter sind.
+Fehler, wenn sie breiter sind. Für Krümel bis 60 Dreiecke gilt als Grenze außerdem
+das halbe Verhältnis von Fläche zu Umfang, etwa ein Viertel ihrer Breite.
 
 ## 6 Muster
 
