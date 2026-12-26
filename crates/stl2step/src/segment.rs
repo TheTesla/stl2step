@@ -31,7 +31,7 @@ pub struct Params {
     pub loose: bool,
     /// Largest angle between neighbouring facets of a smooth surface.
     pub max_angle: f64,
-    pub enabled: [bool; 11],
+    pub enabled: [bool; 12],
 }
 
 /// Recognised surface with its triangles.
@@ -116,6 +116,15 @@ fn hull_corners(p: &mut [[f64; 2]], eps: f64) -> usize {
 /// neighbours.  So planes have a convex hull with five or more corners and are
 /// clearly larger than the triangles around them.
 pub fn certain_plane(m: &Mesh, id: &[u32], tris: &[u32], p: &Params) -> bool {
+    // Grid lines meet a plane in many points.  A curved surface has no such
+    // patch, but a cylinder along a grid axis has strips: where it passes close
+    // to a grid line, three rows of vertices are flat within the noise.  So the
+    // inner vertices have to cover some width.  And a profile is flat at its
+    // points of inflection, but leaves that plane gently.
+    if m.grid > 0.0 {
+        let q = m.inner(tris, |j| id[j] == id[tris[0] as usize]);
+        return q.len() >= 3 && breadth(&q) >= 0.5 * m.grid && !gentle(m, id, tris, p);
+    }
     if tris.len() < 3 {
         return false;
     }
@@ -147,6 +156,47 @@ pub fn certain_plane(m: &Mesh, id: &[u32], tris: &[u32], p: &Params) -> bool {
     (smooth == 0 || total * smooth as f64 >= 4.0 * around)
         && hull_corners(&mut q, 2.0 * p.noise) >= 5
         && (smooth == 0 || !is_strip(&f, m, tris, 4.0 * p.noise))
+}
+
+/// Does the mesh leave a coplanar patch gradually along most of its border?
+///
+/// Beside an inflection a surface rises with the third power of the distance.
+/// The patch ends where that exceeds the noise.  It is at least two cells wide,
+/// so in the next row of vertices, at most twice as far from its middle, the
+/// distance is up to eight times the noise.  A curved surface that touches a
+/// plane is much further away there, unless its radius is hundreds of cells.
+fn gentle(m: &Mesh, id: &[u32], tris: &[u32], p: &Params) -> bool {
+    let q = m.points(tris);
+    let mid = q.iter().fold(V3::ZERO, |a, &b| a + b) / q.len() as f64;
+    let mut c = crate::linalg::Sym3::default();
+    q.iter().for_each(|&p| c.add(p - mid, 1.0));
+    let n = c.eigen().1[0];
+    let (mut all, mut soft) = (0.0, 0.0);
+    for &i in tris {
+        let t = m.tri(i as usize);
+        for k in 0..3 {
+            let j = m.adj[i as usize][k];
+            if j != NONE && id[j as usize] == id[i as usize] {
+                continue;
+            }
+            let l = (t[(k + 1) % 3] - t[k]).norm();
+            all += l;
+            if j != NONE && m.tri(j as usize).iter().all(|&q| (q - mid).dot(n).abs() <= 8.0 * p.noise) {
+                soft += l;
+            }
+        }
+    }
+    soft > 0.5 * all
+}
+
+/// Width of coplanar points across their main direction.
+fn breadth(q: &[V3]) -> f64 {
+    let mid = q.iter().fold(V3::ZERO, |a, &b| a + b) / q.len() as f64;
+    let mut c = crate::linalg::Sym3::default();
+    q.iter().for_each(|&p| c.add(p - mid, 1.0));
+    let across = c.eigen().1[1];
+    let (lo, hi) = q.iter().map(|&p| (p - mid).dot(across)).fold((0f64, 0f64), |(a, b), x| (a.min(x), b.max(x)));
+    hi - lo
 }
 
 /// Do nearly all vertices lie on two opposite parallel border lines?  Then the
@@ -263,7 +313,7 @@ pub fn fit_patch(kind: Kind, m: &Mesh, tris: &[u32], p: &Params) -> Option<Surfa
     None
 }
 
-fn members(s: &Surface, m: &Mesh, seed: u32, free: &[bool], p: &Params) -> Vec<u32> {
+pub fn members(s: &Surface, m: &Mesh, seed: u32, free: &[bool], p: &Params) -> Vec<u32> {
     if !free[seed as usize] || !is_member(s, m, seed as usize, p.tol, p.max_angle) {
         return Vec::new();
     }
@@ -489,7 +539,8 @@ fn best_candidate(s: u32, double: bool, m: &Mesh, fac: &Facets, free: &[bool], p
         better
     };
     // doubly curved: whole vertex neighbourhoods of growing size
-    let sizes: &[usize] = if p.loose { &[2, 12, 40, 100, 250] } else { &[2, 12, 40] };
+    // sizes up to what a fine mesh needs to show the curvature
+    let sizes: &[usize] = if p.loose { &[2, 12, 40, 100, 250] } else { &[2, 12, 40, 160, 640] };
     for &limit in sizes {
         let patch = ball(m, s, limit, free);
         for kind in [Cylinder, Cone, Sphere, Torus, Ellipsoid] {

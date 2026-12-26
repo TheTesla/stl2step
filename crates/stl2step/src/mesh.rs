@@ -29,6 +29,81 @@ pub struct Mesh {
     /// Triangles around each vertex, compressed rows.
     pub vt: Vec<u32>,
     pub vs: Vec<u32>,
+    /// Width of the regular grid the vertices were sampled on, 0 if there is none.
+    pub grid: f64,
+}
+
+/// Width of the cubic grid of an iso-surface mesh (marching cubes).
+///
+/// Its vertices are the points where the surface cuts the grid lines, so two of
+/// their three coordinates are those of grid planes.  No edge is longer than the
+/// diagonal of a cell.
+fn grid_width(v: &[V3], t: &[[u32; 3]], eps: f64) -> f64 {
+    if t.len() < 200 {
+        return 0.0;
+    }
+    let used: std::collections::HashSet<u32> = t.iter().flatten().copied().collect();
+    let axis = |k: usize| {
+        let mut x: Vec<f64> = used.iter().map(|&i| v[i as usize][k]).collect();
+        x.sort_by(f64::total_cmp);
+        // coordinates that many vertices share
+        let runs: Vec<(f64, usize)> = x.chunk_by(|a, b| b - a <= eps).map(|c| (c[c.len() / 2], c.len())).collect();
+        let most = 0.02 * runs.iter().map(|r| r.1).max().unwrap_or(0) as f64;
+        runs.into_iter().filter(|r| r.1 >= 4 && r.1 as f64 >= most).map(|r| r.0).collect::<Vec<f64>>()
+    };
+    let planes = [axis(0), axis(1), axis(2)];
+    let mut gaps: Vec<f64> = planes.iter().flat_map(|x| x.windows(2).map(|w| w[1] - w[0])).collect();
+    if gaps.len() < 6 {
+        return 0.0;
+    }
+    // symmetric parts repeat other coordinates, too; the grid has the most
+    // frequent distance
+    gaps.sort_by(f64::total_cmp);
+    let runs = gaps.chunk_by(|a, b| b - a <= 1e-3 * b);
+    let Some(mut h) = runs.map(|c| (c.iter().sum::<f64>(), c[c.len() / 2])).max_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1) else {
+        return 0.0;
+    };
+    if h <= 20.0 * eps {
+        return 0.0;
+    }
+    // Offset of the grid planes and the exact width over the whole part.  Other
+    // coordinates near a grid plane must not disturb it: the window shrinks and
+    // medians are used.
+    let mut offset = [0.0; 3];
+    for near in [0.02f64, 0.005, 0.001, 0.0003, 0.0003] {
+        let near = near.max(4.0 * eps / h);
+        let phase = |a: f64, o: f64| (a - o) / h - ((a - o) / h).round();
+        let mut slopes = Vec::new();
+        for k in 0..3 {
+            let x = &planes[k];
+            let on = |o: f64| x.iter().copied().filter(|&a| phase(a, o).abs() < near).collect::<Vec<f64>>();
+            let Some(best) = x.iter().map(|&o| on(o)).max_by_key(|s| s.len()) else { return 0.0 };
+            let o = best[best.len() / 2];
+            let mut d: Vec<f64> = best.iter().map(|&a| phase(a, o) * h).collect();
+            let mid = d.len() / 2;
+            offset[k] = o + *d.select_nth_unstable_by(mid, f64::total_cmp).1;
+            // pairs of distant planes
+            let half = best.len() / 2;
+            slopes.extend((0..best.len() - half).filter_map(|i| {
+                let d = best[i + half] - best[i];
+                let n = (d / h).round();
+                (n >= 1.0).then_some(d / n)
+            }));
+        }
+        if slopes.is_empty() {
+            return 0.0;
+        }
+        let mid = slopes.len() / 2;
+        h = *slopes.select_nth_unstable_by(mid, f64::total_cmp).1;
+    }
+    let on = |p: V3| (0..3).filter(|&k| ((p[k] - offset[k]) / h - ((p[k] - offset[k]) / h).round()).abs() * h <= 4.0 * eps).count() >= 2;
+    let good = used.iter().filter(|&&i| on(v[i as usize])).count();
+    let long = t.iter().filter(|t| (0..3).any(|k| (v[t[k] as usize] - v[t[(k + 1) % 3] as usize]).norm() > 1.75 * h)).count();
+    if 100 * good >= 97 * used.len() && 100 * long <= t.len() {
+        h
+    } else {
+        0.0
+    }
 }
 
 fn weld(tri: &[[V3; 3]], eps: f64) -> (Vec<V3>, Vec<[u32; 3]>) {
@@ -77,6 +152,61 @@ fn weld(tri: &[[V3; 3]], eps: f64) -> (Vec<V3>, Vec<[u32; 3]>) {
         }
     }
     (v, idx)
+}
+
+/// Closes holes where single triangles are missing.
+///
+/// Some mesh generators and exporters lose triangles.  The mesh is then no
+/// boundary of a body any more.  Such a hole has very few edges and is tiny
+/// compared to the part; larger openings are left as they are, they may be
+/// meant.
+fn fill_holes(v: &[V3], t: &mut Vec<[u32; 3]>) {
+    const EDGES: usize = 6;
+    const SIZE: f64 = 0.02;
+    let adj = adjacency(t);
+    let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut open: Vec<u32> = Vec::new();
+    for (t, adj) in t.iter().zip(&adj) {
+        for k in (0..3).filter(|&k| adj[k] == NONE) {
+            // the hole is on the other side of the edge
+            next.entry(t[(k + 1) % 3]).or_default().push(t[k]);
+            open.push(t[(k + 1) % 3]);
+        }
+    }
+    if open.is_empty() {
+        return;
+    }
+    let (lo, hi) = t.iter().flatten().fold((V3([f64::MAX; 3]), V3([f64::MIN; 3])), |(lo, hi), &i| {
+        let p = v[i as usize];
+        (V3([0, 1, 2].map(|k| lo[k].min(p[k]))), V3([0, 1, 2].map(|k| hi[k].max(p[k]))))
+    });
+    let limit = SIZE * (hi - lo).norm();
+    let mut done: std::collections::HashSet<u32> = Default::default();
+    for s in open {
+        let mut lp = vec![s];
+        while let Some([n]) = next.get(&lp[lp.len() - 1]).map(|n| &n[..]) {
+            if *n == s || lp.len() > EDGES || lp.contains(n) {
+                break;
+            }
+            lp.push(*n);
+        }
+        let shut = next.get(&lp[lp.len() - 1]).is_some_and(|n| n[..] == [s]);
+        let at = |i: u32| v[i as usize];
+        let wide = lp.iter().any(|&a| lp.iter().any(|&b| (at(a) - at(b)).norm() > limit));
+        if !shut || lp.len() < 3 || lp.len() > EDGES || wide || lp.iter().any(|i| done.contains(i)) {
+            continue;
+        }
+        done.extend(&lp);
+        // the shortest diagonal first
+        while lp.len() > 3 {
+            let n = lp.len();
+            let short = |i: &usize| (at(lp[(i + n - 1) % n]) - at(lp[(i + 1) % n])).norm();
+            let i = (0..n).min_by(|a, b| short(a).total_cmp(&short(b))).unwrap();
+            t.push([lp[(i + n - 1) % n], lp[i], lp[(i + 1) % n]]);
+            lp.remove(i);
+        }
+        t.push([lp[0], lp[1], lp[2]]);
+    }
 }
 
 fn adjacency(t: &[[u32; 3]]) -> Vec<[u32; 3]> {
@@ -210,12 +340,14 @@ impl Mesh {
             return Err("the mesh contains no valid triangles".into());
         }
         flip_degenerate(&v, &mut t, eps);
+        fill_holes(&v, &mut t);
         let mut adj = adjacency(&t);
         let (body, count) = orient(&mut t, &mut adj);
         orient_bodies(&v, &mut t, &mut adj, &body, count);
 
         let n = t.len();
         let mut m = Mesh {
+            grid: grid_width(&v, &t, eps),
             size: 0.0,
             normal: Vec::with_capacity(n),
             smooth: Vec::new(),
@@ -271,6 +403,70 @@ impl Mesh {
             })
             .collect();
         Ok(m)
+    }
+
+    /// Largest gap between a facet and the smooth surface it approximates: a
+    /// chord of length `l` between tangents turning by `a` has the height l·a/8.
+    pub fn chord(&self) -> f64 {
+        (0..self.t.len()).map(|i| self.chord_at(i)).fold(0.0, f64::max)
+    }
+
+    /// The same for a single facet.
+    pub fn chord_at(&self, i: usize) -> f64 {
+        let mut out: f64 = 0.0;
+        let t = self.tri(i);
+        for k in 0..3 {
+            let j = self.adj[i][k];
+            if j == NONE {
+                continue;
+            }
+            let turn = self.normal[i].dot(self.normal[j as usize]).clamp(-1.0, 1.0).acos();
+            if turn > 1e-4 && turn < 0.56 {
+                let e = t[(k + 1) % 3] - t[k];
+                out = out.max(e.cross(t[(k + 2) % 3] - t[k]).norm() / e.norm() * turn / 8.0);
+            }
+        }
+        out
+    }
+
+    /// How far a sharp edge may run beside the mesh of a grid.
+    ///
+    /// Two surfaces at the angle `a` form a wedge.  Where it is thinner than the
+    /// diagonal of a cell, both sides may cut the same grid lines, and the mesh
+    /// does not see it: that is up to √3·h / sin a before the edge.  Below
+    /// `smooth` surfaces do not form a sharp edge.
+    pub fn hidden(&self, sine: f64, smooth: f64) -> f64 {
+        3f64.sqrt() * self.grid / sine.max(smooth.sin())
+    }
+
+    /// Triangles around a vertex.
+    pub fn around(&self, v: usize) -> &[u32] {
+        &self.vt[self.vs[v] as usize..self.vs[v + 1] as usize]
+    }
+
+    /// Vertices of the patch that only touch triangles with `own`.
+    pub fn inner(&self, tris: &[u32], own: impl Fn(usize) -> bool) -> Vec<V3> {
+        let mut v: Vec<u32> = tris.iter().flat_map(|&i| self.t[i as usize]).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.retain(|&v| self.around(v as usize).iter().all(|&j| own(j as usize)));
+        v.into_iter().map(|v| self.v[v as usize]).collect()
+    }
+
+    /// Moves a vertex and updates the triangles around it.
+    pub fn shift(&mut self, v: usize, q: V3) {
+        self.v[v] = q;
+        for k in self.vs[v] as usize..self.vs[v + 1] as usize {
+            let i = self.vt[k] as usize;
+            let [a, b, c] = self.tri(i);
+            let x = (b - a).cross(c - a);
+            let d = x.norm();
+            let l = (b - a).norm2().max((c - b).norm2()).max((a - c).norm2()).sqrt();
+            if d > 0.0 {
+                self.normal[i] = x / d;
+            }
+            (self.area[i], self.height[i], self.centroid[i]) = (0.5 * d, d / l, (a + b + c) / 3.0);
+        }
     }
 
     /// Corner points of a triangle.

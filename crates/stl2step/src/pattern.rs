@@ -450,7 +450,7 @@ fn arrays(
 ) {
     let area = |i: usize| groups[i].iter().map(|&t| m.area[t as usize]).sum::<f64>();
     let items: Vec<Item> = (0..surf.len())
-        .filter(|&i| groups[i].len() > 1 && !matches!(surf[i].kind, Helical | Freeform))
+        .filter(|&i| groups[i].len() > 1 && !matches!(surf[i].kind, Helical | Blend | Freeform))
         .map(|i| {
             let (s, a) = (&surf[i], area(i));
             let mut p = groups[i].iter().fold(V3::ZERO, |q, &t| q + m.centroid[t as usize] * m.area[t as usize]) * (1.0 / a);
@@ -473,7 +473,7 @@ fn arrays(
             s.kind == t.kind
                 && (a.area - b.area).abs() <= 0.05 * a.area
                 && (a.size - b.size).abs() <= 0.05 * a.size + 2.0 * tol
-                && (matches!(s.kind, Extrusion | Revolution | Freeform) || (0..3).all(|j| (s.s[j] - t.s[j]).abs() <= 2.0 * tol))
+                && (matches!(s.kind, Extrusion | Revolution | Blend | Freeform) || (0..3).all(|j| (s.s[j] - t.s[j]).abs() <= 2.0 * tol))
         };
         match sets.iter_mut().rev().take(40).find(|g| same(&g[0])) {
             Some(g) => g.push(k),

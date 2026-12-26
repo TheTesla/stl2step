@@ -205,19 +205,21 @@ impl Writer {
                 Some(line) => self.strip(s, &line, span.turn.unwrap()),
                 None => self.helical(s, span.z),
             },
+            Blend => self.blend(s),
             _ => self.height_field(s),
         }
     }
 
     /// Bicubic B-spline surface; `net` is indexed `[u][v]`.
-    fn bicubic(&mut self, net: &[Vec<V3>], u: (&[f64], &[usize]), v: (&[f64], &[usize]), closed_u: bool) -> usize {
+    fn bicubic(&mut self, net: &[Vec<V3>], u: (&[f64], &[usize]), v: (&[f64], &[usize]), closed: [bool; 2]) -> usize {
         let rows: Vec<String> =
             net.iter().map(|r| refs(r.iter().map(|&p| self.point(p)).collect::<Vec<_>>())).collect();
         let ints = |m: &[usize]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",");
         self.add(format!(
-            "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,{},.F.,.F.,({}),({}),({}),({}),.UNSPECIFIED.)",
+            "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,{},{},.F.,({}),({}),({}),({}),.UNSPECIFIED.)",
             rows.join(","),
-            flag(closed_u),
+            flag(closed[0]),
+            flag(closed[1]),
             ints(u.1),
             ints(v.1),
             reals(u.0),
@@ -261,7 +263,58 @@ impl Writer {
             ((0..=n).map(|i| i as f64).collect(), m)
         };
         let (ku, kv) = (knots(nu), knots(nv));
-        self.bicubic(&net, (&ku.0, &ku.1), (&kv.0, &kv.1), false)
+        self.bicubic(&net, (&ku.0, &ku.1), (&kv.0, &kv.1), [false; 2])
+    }
+
+    /// Freeform surface around an axis: piecewise cubic interpolation of points
+    /// and tangents.  The angles are divided until the error of the circles
+    /// (fourth power of the angle / 384) is small.
+    fn blend(&mut self, s: &Surface) -> usize {
+        let f = s.field.as_ref().unwrap();
+        let wide = s.profile.iter().flat_map(|c| &c.nodes).map(|n| n.p[0].abs()).fold(0.0, f64::max);
+        let rmax = s.s[0].abs() + wide + f.net.iter().fold(0.0, |a: f64, &b| a.max(b));
+        let most = (384.0 * self.tol / 3.0 / rmax).powf(0.25).min(0.8);
+        let nodes = |k: usize| -> Vec<f64> {
+            let mut part = (f.step[k] / most).ceil().max(1.0) as usize;
+            if let (0, Some(c)) = (k, &s.profile) {
+                // the spine is a cubic between its own nodes
+                part = part.max((2.0 * f.step[0] / (c.nodes[1].u - c.nodes[0].u)).ceil() as usize);
+            }
+            let n = f.cells[k] * part;
+            (0..=n).map(|i| f.origin[k] + f.step[k] * i as f64 / part as f64).collect()
+        };
+        let (us, vs) = (nodes(0), nodes(1));
+        let at = |u: f64, v: f64| {
+            let (l, (su, cu), (sv, cv)) = (f.eval(u, v).0, u.sin_cos(), (v + s.s[1]).sin_cos());
+            let c = s.spine(u).0;
+            let r = c[0] + l * cv;
+            s.world(v3(r * cu, r * su, c[1] + l * sv))
+        };
+        // derivatives of the position; the field itself is a cubic in between
+        let diff = |g: &dyn Fn(f64) -> V3, x: f64, h: f64| (g(x + h) * 8.0 - g(x - h) * 8.0 - g(x + 2.0 * h) + g(x - 2.0 * h)) / (12.0 * h);
+        let (hu, hv) = (1e-3 * f.step[0], 1e-3 * f.step[1]);
+        let line = |g: &dyn Fn(f64) -> V3| -> Spline<3> {
+            Spline { closed: f.closed, nodes: us.iter().map(|&u| Node { p: g(u).0, t: diff(g, u, hu).0, u }).collect() }
+        };
+        let lines: Vec<(Spline<3>, Spline<3>)> = vs
+            .iter()
+            .map(|&v| (line(&|u| at(u, v)), line(&|u| diff(&|v| at(u, v), v, hv))))
+            .collect();
+        let (_, ku, mu) = lines[0].0.bspline();
+        let ctrl: Vec<(Vec<[f64; 3]>, Vec<[f64; 3]>)> = lines.iter().map(|(a, b)| (a.bspline().0, b.bspline().0)).collect();
+        let mut mv = Vec::new();
+        let net: Vec<Vec<V3>> = (0..ctrl[0].0.len())
+            .map(|i| {
+                let nodes = ctrl.iter().zip(&vs).map(|((p, t), &u)| Node { p: p[i], t: t[i], u }).collect();
+                let (c, _, m) = Spline { closed: false, nodes }.bspline();
+                mv = m;
+                c.into_iter().map(V3).collect()
+            })
+            .collect();
+        // The long direction comes second: OpenCASCADE integrates along the first
+        // one with a fixed number of points, however often the surface waves.
+        let net: Vec<Vec<V3>> = (0..net[0].len()).map(|j| net.iter().map(|r| r[j]).collect()).collect();
+        self.bicubic(&net, (&vs, &mv), (&ku, &mu), [false, f.closed])
     }
 
     /// Meridian line (radius, height) under a screw motion between two angles.
@@ -276,7 +329,7 @@ impl Writer {
             .iter()
             .map(|c| mc.iter().map(|m| s.world(v3(c[0] * m[0], c[0] * m[1], c[1] + m[2]))).collect())
             .collect();
-        self.bicubic(&net, (&ku, &mu), (&kv, &mv), false)
+        self.bicubic(&net, (&ku, &mu), (&kv, &mv), [false; 2])
     }
 
     /// Cosine and sine of `start + w * z` and `z` itself over a range of z.
@@ -312,7 +365,7 @@ impl Writer {
                     .collect()
             })
             .collect();
-        self.bicubic(&net, (&ku, &mu), (&kv, &mv), p.closed)
+        self.bicubic(&net, (&ku, &mu), (&kv, &mv), [p.closed, false])
     }
 
     /// STEP has no ellipsoid: exact rational quadratic B-spline surface.
@@ -537,8 +590,9 @@ pub fn write(
             })
             .collect();
         let g = w.surface(s, &spans[f.surface]);
-        let id =
-            w.unique(format!("ADVANCED_FACE({},{},#{g},{})", text(&describe(s)), refs(fb), flag(s.sign > 0.0)));
+        // the parameters of a blend are swapped, which turns its normal
+        let same = (s.sign > 0.0) != (s.kind == Blend);
+        let id = w.unique(format!("ADVANCED_FACE({},{},#{g},{})", text(&describe(s)), refs(fb), flag(same)));
         let k = *shell_of.entry(f.body).or_insert_with(|| {
             shells.push((f.body, Vec::new()));
             shells.len() - 1

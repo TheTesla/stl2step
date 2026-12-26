@@ -262,7 +262,8 @@ def compare(step_path, mesh, tolerance, limits=None, samples=1500, seed=0, patie
     lim = Limits(
         volume=lim.volume
         if lim.volume is not None
-        else 1.5 * chords + 2 * ma * tolerance + 1e-6 * mv,
+        # however coarse the mesh is, the volume is off by one percent at most
+        else min(1.5 * chords + 2 * ma * tolerance + 1e-6 * mv, 0.01 * mv),
         area=lim.area if lim.area is not None else ma * (0.02 + 20 * tolerance / mesh.size),
         distance=lim.distance if lim.distance is not None else 3 * tolerance,
     )

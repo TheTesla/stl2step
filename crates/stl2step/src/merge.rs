@@ -49,7 +49,15 @@ fn unite(m: &Mesh, a: &Candidate, b: &Candidate, p: &Params) -> Option<(usize, S
         return None;
     }
     s.sign = 1.0;
-    Some((old - cost(&s), s))
+    facing(&s, s.sign, m, &tris, p).then(|| (old - cost(&s), s))
+}
+
+/// Do the triangles face the same way as the surface?  All corners of an end
+/// face lie on the wall around it, so the distance alone does not tell.
+fn facing(s: &Surface, sign: f64, m: &Mesh, tris: &[u32], p: &Params) -> bool {
+    tris.iter().map(|&i| i as usize).all(|i| {
+        m.height[i] < 4.0 * p.tol || sign * s.eval(m.centroid[i]).1.dot(m.normal[i]) > 0.7
+    })
 }
 
 /// Merges neighbouring patches while the description gets shorter.
@@ -162,7 +170,10 @@ fn special(m: &Mesh, g: Patch, p: &Params) -> Patch {
         if !p.enabled[k as usize] || (k == Torus && g.1.len() < 40) {
             continue;
         }
-        if let Some(s) = fit_patch(k, m, &g.1, p).filter(|s| has_evidence(s, m, &g.1, p.tol) && clear_of_apex(s, m, &g.1)) {
+        let fits = |s: &Surface| {
+            has_evidence(s, m, &g.1, p.tol) && clear_of_apex(s, m, &g.1) && facing(s, orientation(s, m, &g.1), m, &g.1, p)
+        };
+        if let Some(s) = fit_patch(k, m, &g.1, p).filter(fits) {
             return (s, g.1);
         }
     }

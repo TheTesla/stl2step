@@ -4,9 +4,11 @@
 //! watertight solid.
 
 use crate::curve::{self, Curve, Fit};
+use crate::distance::Tree;
 use crate::linalg::{solve, V3};
 use crate::mesh::{Mesh, NONE};
 use crate::segment::Params;
+use crate::spline::{Node, Spline};
 use crate::surface::{Surface, *};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,7 +38,8 @@ pub struct Brep {
 pub fn project(p: V3, on: &[&Surface], noise: f64) -> (V3, f64) {
     let mut q = p;
     let mut best = (p, f64::INFINITY);
-    for _ in 0..15 {
+    let mut last = V3::ZERO;
+    for _ in 0..25 {
         let ev: Vec<(f64, V3)> = on.iter().map(|s| s.eval(q)).collect();
         let w = ev.iter().map(|e| e.0.abs()).fold(0.0, f64::max);
         if !w.is_finite() {
@@ -44,6 +47,11 @@ pub fn project(p: V3, on: &[&Surface], noise: f64) -> (V3, f64) {
         }
         if w < best.1 {
             best = (q, w);
+        } else if on.len() > 2 && last.norm() > 100.0 * noise {
+            // the step to a corner went too far
+            last = last * 0.4;
+            q = best.0 + last;
+            continue;
         } else if w > 0.9 * best.1 {
             break;
         }
@@ -67,7 +75,8 @@ pub fn project(p: V3, on: &[&Surface], noise: f64) -> (V3, f64) {
         if !solve(&mut a, &mut b) {
             break;
         }
-        q += V3(b);
+        last = V3(b);
+        q += last;
     }
     best
 }
@@ -139,14 +148,136 @@ struct Builder<'a> {
 ///
 /// Also returns the triangles along contours that still cross or leave their
 /// curved surface.
+/// Point close to `p` and close to all surfaces.
+///
+/// Where surfaces meet at a small angle their intersection is hardly defined
+/// sideways: an error of a micrometre moves it by a whole cell.  So a move
+/// costs a little, a hundredth of its length counts like a distance.
+fn glance(p: V3, on: &[&Surface]) -> V3 {
+    let mut q = p;
+    for _ in 0..12 {
+        let mut a = [0.0; 9];
+        let mut b = [0.0; 3];
+        for (d, n) in on.iter().map(|s| s.eval(q)) {
+            for i in 0..3 {
+                b[i] -= n[i] * d;
+                for j in 0..3 {
+                    a[3 * i + j] += n[i] * n[j];
+                }
+            }
+        }
+        for i in 0..3 {
+            a[4 * i] += 1e-4;
+            b[i] += 1e-4 * (p[i] - q[i]);
+        }
+        if !solve(&mut a, &mut b) {
+            return p;
+        }
+        q += V3(b);
+        if V3(b).norm() < 1e-4 * (q - p).norm() {
+            break;
+        }
+    }
+    if q.is_finite() { q } else { p }
+}
+
+/// Where two surfaces touch: distance to the line of contact, measured across
+/// it, and that direction.
+///
+/// Beside the line of contact the normals turn apart, fastest across it.  `h`
+/// is the step for the curvatures.
+fn contact(q: V3, a: &Surface, b: &Surface, h: f64) -> Option<(f64, V3)> {
+    let (n, k) = (a.eval(q).1, b.eval(q).1);
+    if n.cross(k).norm() > 0.5 {
+        return None;
+    }
+    let sign = n.dot(k).signum();
+    let turn = |q: V3| a.eval(q).1 - b.eval(q).1 * sign;
+    let x = n.perpendicular();
+    let y = n.cross(x);
+    let (dx, dy) = (
+        (turn(q + x * h) - turn(q - x * h)) * (0.5 / h),
+        (turn(q + y * h) - turn(q - y * h)) * (0.5 / h),
+    );
+    // eigenvector of the difference of both curvature tensors
+    let (p, r, s) = (x.dot(dx), y.dot(dy), 0.5 * (x.dot(dy) + y.dot(dx)));
+    let root = (0.25 * (p - r).powi(2) + s * s).sqrt();
+    let bend = 0.5 * (p + r) + root * if p + r < 0.0 { -1.0 } else { 1.0 };
+    let w = 0.5 * (2.0 * s).atan2(p - r) + if p + r < 0.0 { std::f64::consts::FRAC_PI_2 } else { 0.0 };
+    let u = x * w.cos() + y * w.sin();
+    // without a clear difference of the curvatures there is no line
+    (bend.abs() * h > 1e-5).then(|| (turn(q).dot(u) / bend, u))
+}
+
+/// Like [`project`], but where surfaces touch each other the point also moves
+/// onto their line of contact.  `None` if they do not really touch.
+fn touch(p: V3, on: &[&Surface], noise: f64, tol: f64, h: f64) -> Option<V3> {
+    let pairs: Vec<(usize, usize)> = (0..on.len())
+        .flat_map(|i| (i + 1..on.len()).map(move |j| (i, j)))
+        .filter(|&(i, j)| contact(p, on[i], on[j], h).is_some())
+        .collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut q = p;
+    for _ in 0..20 {
+        let mut rows: Vec<(f64, V3)> = on.iter().map(|s| s.eval(q)).collect();
+        for &(i, j) in &pairs {
+            rows.push(contact(q, on[i], on[j], h)?);
+        }
+        let mut a = [0.0; 9];
+        let mut b = [0.0; 3];
+        for (d, n) in &rows {
+            for i in 0..3 {
+                b[i] -= n[i] * d;
+                for j in 0..3 {
+                    a[3 * i + j] += n[i] * n[j];
+                }
+            }
+        }
+        (0..3).for_each(|i| a[4 * i] += 1e-6);
+        if !solve(&mut a, &mut b) {
+            return None;
+        }
+        q += V3(b);
+        if V3(b).norm() <= 0.01 * noise {
+            break;
+        }
+    }
+    let near = |&(i, j): &(usize, usize)| contact(q, on[i], on[j], h).is_some_and(|c| c.0.abs() <= 10.0 * tol);
+    (on.iter().all(|s| s.dist(q) <= tol) && pairs.iter().all(near)).then_some(q)
+}
+
 pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, Vec<u32>) {
     let mut care: Vec<u8> = Vec::new();
+    // the last resort are mesh edges, but on a grid those are beside the surfaces
+    let most = if m.grid > 0.0 { 2 } else { 3 };
     let mut pinned: HashSet<u32> = HashSet::new();
+    // contours that are fitted already, with their freedom and their ends
+    let mut done: Vec<Option<(u8, [bool; 2], Vec<Curve>)>> = Vec::new();
+    let facets: Vec<[V3; 3]> = if p.loose { (0..m.t.len()).map(|i| m.tri(i)).collect() } else { Vec::new() };
+    let tree = Tree::new(&facets);
+    let apart = 3.0 * p.tol + 1.5 * m.chord();
+    let bulge = 3.0 * p.tol + 1.5 * m.chord() + 0.25 * m.grid;
     loop {
         let mut b = Builder::new(m, region, surf, p);
         b.pinned = pinned.clone();
         let (half, chains) = b.chains();
         care.resize(chains.len(), 0);
+        done.resize(chains.len(), None);
+        let fresh: Vec<bool> = done
+            .par_iter_mut()
+            .zip(&chains)
+            .zip(&care)
+            .map(|((d, ch), &care)| {
+                let ends = [ch.seq[0], ch.seq[ch.seq.len() - 1]].map(|v| b.pinned.contains(&v));
+                let new = !d.as_ref().is_some_and(|d| d.0 == care && d.1 == ends);
+                if new {
+                    *d = Some((care, ends, b.curves_of(ch, care)));
+                }
+                new
+            })
+            .collect();
         let mut start: HashMap<(u32, u32), (usize, bool)> = HashMap::new();
         let mut parts = Vec::with_capacity(chains.len());
         let mut chain_of = Vec::new();
@@ -154,29 +285,44 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
             let seq = &ch.seq;
             start.insert((seq[0], seq[1]), (c, true));
             start.insert((seq[seq.len() - 1], seq[seq.len() - 2]), (c, false));
-            parts.push(b.edges_of(ch, care[c]));
+            parts.push(b.edges_of(ch, done[c].as_ref().map_or(Vec::new(), |d| d.2.clone())));
             chain_of.resize(b.out.edges.len(), c);
         }
         b.faces(&half, &start, &parts);
+        // a truncated edge runs beside the mesh
+        let limit: Vec<f64> = (b.out.edges.iter().zip(&chain_of))
+            .map(|(e, &c)| {
+                let sine = (0..=8).map(|i| sine(e.curve.at(i as f64 / 8.0), &b.on(&chains[c].sig)));
+                apart + m.hidden(sine.fold(1.0, f64::min), p.max_angle)
+            })
+            .collect();
         if !p.loose {
             return (b.out, Vec::new());
         }
+        // contours are only as exact as the surfaces they lie on
+        let exact: Vec<f64> = chain_of.iter().map(|&c| b.tol_on(&b.on(&chains[c].sig))).collect();
         let mut again = false;
-        for e in b.out.crossings(surf) {
+        // A face without a new contour was checked before: its defects have
+        // changed one of its contours, or nothing can be done about them.
+        let new: Vec<&Face> =
+            b.out.faces.iter().filter(|f| f.loops.iter().flatten().any(|x| fresh[chain_of[x.0]])).collect();
+        for e in b.out.crossings(&new, surf) {
             let c = &mut care[chain_of[e]];
             let seq = &chains[chain_of[e]].seq;
-            if *c < 3 {
+            if *c < most {
                 *c += 1;
                 again = true;
-            } else {
-                again |= pinned.insert(seq[0]) | pinned.insert(seq[seq.len() - 1]);
+            } else if pinned.insert(seq[0]) | pinned.insert(seq[seq.len() - 1]) {
+                again = true;
+            } else if *c < 3 {
+                // mesh edges do not cross, however little they fit
+                *c = 3;
+                again = true;
             }
         }
         // corners of nearly tangential surfaces slide along the contour, which
         // then turns back; they stay where the mesh has them
-        let turns: Vec<(usize, [usize; 2])> = b
-            .out
-            .faces
+        let turns: Vec<(usize, [usize; 2])> = new
             .par_iter()
             .filter(|f| surf[f.surface].curved())
             .flat_map_iter(|f| b.out.spikes(f, &surf[f.surface], p.tol))
@@ -190,7 +336,7 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                 }
                 // pinned already, or a corner inside of one contour
                 for c in edges.map(|e| chain_of[e]) {
-                    if care[c] < 3 {
+                    if care[c] < most {
                         care[c] += 1;
                         again = true;
                     }
@@ -198,37 +344,110 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
             }
         }
         // contours that leave their surface get less freedom, too
-        let stray: HashSet<usize> = b
-            .out
-            .faces
+        let stray: HashSet<usize> = new
             .par_iter()
             .filter(|f| surf[f.surface].curved())
-            .flat_map_iter(|f| b.out.stray_edges(f, &surf[f.surface], 8.0 * p.tol))
+            .flat_map_iter(|f| b.out.stray_edges(f, &surf[f.surface], 8.0, &exact))
             .map(|e| chain_of[e])
             .collect();
         for c in stray {
-            if care[c] < 3 {
+            if care[c] < most {
                 care[c] += 1;
                 again = true;
             }
         }
+        // Contours and corners stay close to the mesh.  Where surfaces meet at a
+        // small angle, their intersection may run far away from it.
+        let mut far = b.out.apart(&|e| fresh[chain_of[e]], &tree, &limit);
+        far.par_extend(new.par_iter().flat_map_iter(|f| b.out.bulging(f, &surf[f.surface], &tree, &limit)));
+        far.sort_unstable();
+        far.dedup();
+        if !far.is_empty() {
+            let mesh_vertex: HashMap<usize, u32> = b.vertex_of.iter().map(|(&m, &v)| (v, m)).collect();
+            for e in far {
+                let c = chain_of[e];
+                for v in b.out.edges[e].ends {
+                    let off = tree.within(&[b.out.vertices[v]], limit[e])[0] >= limit[e];
+                    if off && mesh_vertex.get(&v).is_some_and(|&v| pinned.insert(v)) {
+                        again = true;
+                    }
+                }
+                if care[c] < most {
+                    care[c] += 1;
+                    again = true;
+                }
+            }
+        }
         if !again {
+            // facets that the surface of their region leaves: at a vertex, unless
+            // that lies on a neighbour, or by a bulge in between
+            let b_off = |i: usize| {
+                let s = &surf[region[i] as usize];
+                let t = m.tri(i);
+                let far = |s: &Surface, q: V3| s.dist(q) > 3.0 * p.tol.max(s.slack);
+                let lost = |k: usize| {
+                    far(s, t[k]) && {
+                        let v = m.t[i][k] as usize;
+                        let on = &m.vt[m.vs[v] as usize..m.vs[v + 1] as usize];
+                        on.iter().all(|&j| far(&surf[region[j as usize] as usize], t[k]))
+                    }
+                };
+                const IN: [[f64; 3]; 7] = [
+                    [0.34, 0.33, 0.33],
+                    [0.5, 0.5, 0.0],
+                    [0.0, 0.5, 0.5],
+                    [0.5, 0.0, 0.5],
+                    [0.7, 0.15, 0.15],
+                    [0.15, 0.7, 0.15],
+                    [0.15, 0.15, 0.7],
+                ];
+                // facets that cut off an edge are off all surfaces in between
+                let whole = t.iter().all(|&q| !far(s, q));
+                (0..3).any(lost)
+                    || s.curved() && whole && IN.iter().any(|w| s.dist(t[0] * w[0] + t[1] * w[1] + t[2] * w[2]) > bulge)
+            };
             let mut out = b.out;
             out.contract(3.0 * p.tol);
             out.drop_slivers(3.0 * p.tol);
             let mut size = vec![0; surf.len()];
             region.iter().for_each(|&r| size[r as usize] += 1);
+            // area and vector area of the triangles of each surface
+            let mut covered = vec![(0.0, V3([0.0; 3])); surf.len()];
+            for (i, &r) in region.iter().enumerate() {
+                let c = &mut covered[r as usize];
+                *c = (c.0 + m.area[i], c.1 + m.normal[i] * m.area[i]);
+            }
+            let mut turned = vec![false; surf.len()];
+            for f in &out.faces {
+                turned[f.surface] |= out.turned(f, covered[f.surface]);
+            }
             let mesh_vertex: HashMap<usize, u32> = b.vertex_of.iter().map(|(&m, &v)| (v, m)).collect();
             let mut bad: Vec<u32> = out
                 .faces
                 .par_iter()
-                .filter(|f| surf[f.surface].curved())
                 .flat_map_iter(|f| {
+                    let curved = surf[f.surface].curved();
                     let mut e = out.face_crossings(f, &surf[f.surface]);
                     // small cones and the like are hardly more than a guess
                     let small = surf[f.surface].kind != Freeform && size[f.surface] <= 60;
-                    e.extend(out.stray_edges(f, &surf[f.surface], if small { 5.0 } else { 25.0 } * p.tol));
-                    let mut near: HashSet<u32> = e.iter().flat_map(|&e| chains[chain_of[e]].seq.iter().copied()).collect();
+                    // A contour a tenth of a cell beside its surface is better
+                    // than the triangles that would take its place.
+                    let (times, least) = (if small { 5.0 } else { 10.0 }, if small { 0.03 } else { 0.1 } * m.grid);
+                    let beside: Vec<f64> = exact.iter().map(|x| (times * x).max(least)).collect();
+                    e.extend(out.stray_edges(f, &surf[f.surface], 1.0, &beside));
+                    if curved {
+                        e.extend(out.touching(f, 0.25 * p.tol, 4.0 * p.tol));
+                    }
+                    e.extend(out.bulging(f, &surf[f.surface], &tree, &limit));
+                    let mut near: HashSet<u32> = HashSet::new();
+                    for e in e {
+                        // only where the edge is, not along the whole contour
+                        let x = &out.edges[e];
+                        let at: Vec<V3> = (0..=8).map(|i| x.curve.at(i as f64 / 8.0)).collect();
+                        let l = at.windows(2).map(|w| (w[1] - w[0]).norm()).fold(2.0 * m.grid, f64::max);
+                        let close = |v: u32| m.grid == 0.0 || at.iter().any(|&q| (m.v[v as usize] - q).norm() <= l);
+                        near.extend(chains[chain_of[e]].seq.iter().copied().filter(|&v| close(v)));
+                    }
                     near.extend(out.spikes(f, &surf[f.surface], p.tol).into_iter().filter_map(|v| mesh_vertex.get(&v.0)));
                     let r = f.surface as u32;
                     near.into_iter().flat_map(move |v| {
@@ -239,6 +458,9 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
                     })
                 })
                 .collect();
+            bad.par_extend(
+                (0..m.t.len()).into_par_iter().filter(|&i| turned[region[i] as usize] || b_off(i)).map(|i| i as u32),
+            );
             bad.sort_unstable();
             bad.dedup();
             return (out, bad);
@@ -246,10 +468,115 @@ pub fn build(m: &Mesh, region: &[u32], surf: &[Surface], p: &Params) -> (Brep, V
     }
 }
 
+/// How well the surfaces determine their common point: the sine of the angle
+/// between two, and for a corner the largest triple product of the normals.
+/// The contour of two surfaces is hidden up to `1 / sin` beside the mesh, and
+/// the third one cuts it at an angle again.
+fn steepness(q: V3, on: &[&Surface]) -> f64 {
+    let n: Vec<V3> = on.iter().map(|s| s.eval(q).1).collect();
+    if n.len() < 3 {
+        return sine(q, on);
+    }
+    let mut out: f64 = 0.0;
+    for (i, a) in n.iter().enumerate() {
+        for (j, b) in n.iter().enumerate().skip(i + 1) {
+            n[j + 1..].iter().for_each(|c| out = out.max(a.cross(*b).dot(*c).abs()));
+        }
+    }
+    out
+}
+
+/// Sine of the largest angle between surfaces at a point.
+fn sine(q: V3, on: &[&Surface]) -> f64 {
+    let n: Vec<V3> = on.iter().map(|s| s.eval(q).1).collect();
+    n.iter().flat_map(|a| n.iter().map(|b| a.cross(*b).norm())).fold(0.0, f64::max)
+}
+
 impl Brep {
-    /// Edges of a face that leave its surface by more than `limit`.
-    fn stray_edges(&self, f: &Face, s: &Surface, limit: f64) -> Vec<usize> {
-        let far = |e: usize| (1..8).any(|i| s.dist(self.edges[e].curve.at(i as f64 / 8.0)) > limit);
+    /// Edges that are at least `limit` away from the mesh somewhere.
+    fn apart(&self, only: &dyn Fn(usize) -> bool, mesh: &Tree, limit: &[f64]) -> Vec<usize> {
+        const N: usize = 16;
+        let ids: Vec<usize> = (0..self.edges.len()).filter(|&e| only(e)).collect();
+        let pts: Vec<V3> =
+            ids.iter().flat_map(|&e| (0..=N).map(move |i| self.edges[e].curve.at(i as f64 / N as f64))).collect();
+        let d = mesh.within(&pts, ids.iter().map(|&e| limit[e]).fold(0.0, f64::max));
+        ids.into_iter().zip(d.chunks(N + 1)).filter(|x| x.1.iter().any(|&d| d >= limit[x.0])).map(|x| x.0).collect()
+    }
+
+    /// Whether the contour runs the wrong way round and thus encloses the
+    /// rest of the surface.  The vector area depends on nothing but the
+    /// border, so face and triangles have the same one.  It says something
+    /// as long as the patch is not bent back onto itself.
+    fn turned(&self, f: &Face, (area, mesh): (f64, V3)) -> bool {
+        if mesh.norm() < 0.5 * area {
+            return false;
+        }
+        const N: usize = 16;
+        let Some(o) = f.loops.iter().flatten().next().map(|x| self.edges[x.0].curve.at(0.0)) else { return false };
+        let mut sum = V3([0.0; 3]);
+        for &(e, fwd) in f.loops.iter().flatten() {
+            let c = &self.edges[e].curve;
+            let n = if matches!(c, Curve::Line { .. }) { 1 } else { N };
+            let at = |i: usize| c.at(i as f64 / n as f64) - o;
+            let part = (0..n).fold(V3([0.0; 3]), |s, i| s + at(i).cross(at(i + 1)) * 0.5);
+            sum = if fwd { sum + part } else { sum - part };
+        }
+        sum.dot(mesh) < 0.1 * mesh.dot(mesh)
+    }
+
+    /// Edges of a small face that come closer than `limit` to another one,
+    /// further than `free` away from their common corner.
+    fn touching(&self, f: &Face, limit: f64, free: f64) -> Vec<usize> {
+        const N: usize = 24;
+        let edges: Vec<usize> = f.loops.iter().flatten().map(|x| x.0).collect();
+        if edges.len() > 40 {
+            return Vec::new();
+        }
+        let lines: Vec<Vec<V3>> =
+            edges.iter().map(|&e| (0..=N).map(|i| self.edges[e].curve.at(i as f64 / N as f64)).collect()).collect();
+        let mut out = Vec::new();
+        for (i, p) in lines.iter().enumerate() {
+            for (j, q) in lines.iter().enumerate() {
+                if edges[i] == edges[j] {
+                    continue;
+                }
+                let corners = self.edges[edges[j]].ends.map(|v| self.vertices[v]);
+                let hit = p.iter().filter(|x| corners.iter().all(|&c| (**x - c).norm() > free)).any(|&x| {
+                    q.windows(2).any(|w| {
+                        let d = w[1] - w[0];
+                        let s = ((x - w[0]).dot(d) / d.norm2().max(1e-300)).clamp(0.0, 1.0);
+                        (w[0] + d * s - x).norm() < limit
+                    })
+                });
+                if hit {
+                    out.extend([edges[i], edges[j]]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Edges of a face beside which its surface is at least `limit` away from
+    /// the mesh.
+    fn bulging(&self, f: &Face, s: &Surface, mesh: &Tree, limit: &[f64]) -> Vec<usize> {
+        const N: usize = 16;
+        let edges: Vec<usize> = f.loops.iter().flatten().map(|x| x.0).collect();
+        let foot = |q: V3| {
+            let (d, n) = s.eval(q);
+            q - n * d
+        };
+        let pts: Vec<V3> = edges
+            .iter()
+            .flat_map(|&e| (0..=N).map(move |i| foot(self.edges[e].curve.at(i as f64 / N as f64))))
+            .collect();
+        let d = mesh.within(&pts, edges.iter().map(|&e| limit[e]).fold(0.0, f64::max));
+        edges.into_iter().zip(d.chunks(N + 1)).filter(|x| x.1.iter().any(|&d| d >= limit[x.0])).map(|x| x.0).collect()
+    }
+
+    /// Edges of a face that leave its surface by more than `times` their
+    /// precision.
+    fn stray_edges(&self, f: &Face, s: &Surface, times: f64, exact: &[f64]) -> Vec<usize> {
+        let far = |e: usize| (1..8).any(|i| s.dist(self.edges[e].curve.at(i as f64 / 8.0)) > times * exact[e]);
         f.loops.iter().flatten().map(|x| x.0).filter(|&e| far(e)).collect()
     }
 
@@ -330,7 +657,15 @@ impl Brep {
                         let n = s.nodes.len() - 1;
                         s.nodes[if first { 0 } else { n }].p = self.vertices[keep].0;
                     }
-                    Curve::Conic { .. } => {}
+                    // an arc only stays one if it still meets the corner
+                    c @ Curve::Conic { .. } => {
+                        let end = if first { 0.0 } else { 1.0 };
+                        if (c.at(end) - self.vertices[keep]).norm() > limit {
+                            let mut q: Vec<[f64; 3]> = (0..=12).map(|i| c.at(i as f64 / 12.0).0).collect();
+                            q[if first { 0 } else { 12 }] = self.vertices[keep].0;
+                            *c = Curve::Spline(Spline::interpolate(&q, false));
+                        }
+                    }
                 }
                 at[keep].push(e);
             }
@@ -443,8 +778,8 @@ impl Brep {
     }
 
     /// Edges that intersect another edge of the same face or themselves.
-    pub fn crossings(&self, surf: &[Surface]) -> Vec<usize> {
-        let mut bad: Vec<usize> = self.faces.par_iter().flat_map_iter(|f| self.face_crossings(f, &surf[f.surface])).collect();
+    pub fn crossings(&self, faces: &[&Face], surf: &[Surface]) -> Vec<usize> {
+        let mut bad: Vec<usize> = faces.par_iter().flat_map_iter(|f| self.face_crossings(f, &surf[f.surface])).collect();
         bad.sort_unstable();
         bad.dedup();
         bad
@@ -453,18 +788,29 @@ impl Brep {
     fn face_crossings(&self, f: &Face, s: &Surface) -> Vec<usize> {
         // sampled contour: (edge, start, end, distance of the start to the surface)
         let mut seg: Vec<(usize, V3, V3, f64)> = Vec::new();
-        for &(e, fwd) in f.loops.iter().flatten() {
+        // Neighbouring curves are fitted independently.  At an acute corner
+        // they may cross once more right beside it.
+        let ends = |&(e, fwd): &(usize, bool)| {
+            let c = &self.edges[e].curve;
+            let (a, b) = ((c.at(0.1) - c.at(0.0)).unit(), (c.at(0.9) - c.at(1.0)).unit());
+            if fwd { [a, b] } else { [b, a] }
+        };
+        let acute = |l: &[(usize, bool)], i: usize| {
+            let [start, end] = ends(&l[i]);
+            l.len() > 1
+                && (start.dot(ends(&l[(i + l.len() - 1) % l.len()])[1]) > 0.5 || end.dot(ends(&l[(i + 1) % l.len()])[0]) > 0.5)
+        };
+        for (e, fwd, wedge) in f.loops.iter().flat_map(|l| (0..l.len()).map(move |i| (l, i))).map(|(l, i)| (l[i].0, l[i].1, acute(l, i))) {
             let c = &self.edges[e].curve;
             let n = match c {
                 Curve::Line { .. } => 1,
                 Curve::Conic { u0, u1, .. } => ((u1 - u0) / 0.15).ceil() as usize,
+                Curve::Spline(q) if q.nodes.len() == 2 => 3,
                 Curve::Spline(q) => 6 * q.nodes.len(),
             };
-            // Neighbouring curves are fitted independently.  At an acute corner
-            // they may cross once more right beside it, so the first and the
-            // last step are divided further towards the corner.
+            // the first and the last step are divided further towards a corner
             let mut at: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
-            if !matches!(c, Curve::Line { .. }) {
+            if (wedge || n > 3) && !matches!(c, Curve::Line { .. }) {
                 for k in 1..=6 {
                     let x = 0.5f64.powi(k) / n as f64;
                     at.extend([x, 1.0 - x]);
@@ -600,6 +946,10 @@ impl<'a> Builder<'a> {
         (half, chains)
     }
 
+    fn on(&self, sig: &[u32]) -> Vec<&'a Surface> {
+        sig.iter().filter(|&&r| r != NONE).map(|&r| &self.surf[r as usize]).collect()
+    }
+
     /// How far a contour point may move: the mesh of a sharp edge is
     /// truncated by up to one triangle.
     fn reach(&self, i: u32) -> f64 {
@@ -614,7 +964,7 @@ impl<'a> Builder<'a> {
             l += (q[1] - q[0]).norm() + (q[2] - q[1]).norm() + (q[0] - q[2]).norm();
             n += 3.0;
         }
-        (l / n).max(5.0 * self.p.tol)
+        (l / n).max(5.0 * self.p.tol).max(self.m.hidden(1.0, self.p.max_angle))
     }
 
     fn moved(&self, i: u32, on: &[u32]) -> V3 {
@@ -623,11 +973,58 @@ impl<'a> Builder<'a> {
         if !self.p.loose && s.iter().all(|s| !s.curved()) {
             return p;
         }
-        let (q, _) = project(p, &s, self.p.noise);
-        if (q - p).norm() <= self.reach(i) {
+        let q = self.touched(p, &s).unwrap_or_else(|| self.placed(p, &s));
+        // A contour may cross the third surface of a corner at a small angle
+        // although all three meet sharply.  Such a corner may be far, but only
+        // if it exists: surfaces that are approximations just miss each other.
+        let met = s.iter().all(|s| s.kind != Freeform && s.dist(q) <= self.tol_on(&[s]));
+        let flat = if s.len() > 2 && met { 0.05 } else { self.p.max_angle };
+        let angle = if met { steepness(p, &s) } else { sine(p, &s) };
+        let hidden = self.m.hidden(angle, flat);
+        if (q - p).norm() <= self.reach(i).max(hidden) {
             q
         } else {
             p
+        }
+    }
+
+    /// Nearest common point of the surfaces, as far as they determine it.
+    fn placed(&self, p: V3, on: &[&Surface]) -> V3 {
+        if self.m.grid > 0.0 && self.p.loose && on.len() > 1 && steepness(p, on) < 0.2 {
+            let q = glance(p, on);
+            if on.iter().all(|s| s.dist(q) <= 3.0 * self.tol_on(on)) {
+                return q;
+            }
+        }
+        project(p, on, self.p.noise).0
+    }
+
+    /// Point on the line of contact of surfaces that are known exactly.
+    fn touched(&self, p: V3, on: &[&Surface]) -> Option<V3> {
+        // normals of fitted fields are not exact enough to compare
+        if self.m.grid == 0.0 || on.iter().any(|s| matches!(s.kind, Blend | Freeform)) {
+            return None;
+        }
+        let q = touch(p, on, self.p.noise, self.tol_on(on), 0.02 * self.m.grid)?;
+        ((q - p).norm() <= 2.0 * self.m.grid).then_some(q)
+    }
+
+    /// Direction of the contour at a point on it.
+    fn along(&self, p: V3, a: &Surface, b: &Surface) -> Option<V3> {
+        let n = a.eval(p).1;
+        let t = n.cross(b.eval(p).1);
+        if t.norm() >= 0.2 {
+            return Some(t.unit());
+        }
+        self.touched(p, &[a, b]).filter(|q| (*q - p).norm() <= 10.0 * self.tol_on(&[a, b]))?;
+        contact(p, a, b, 0.02 * self.m.grid).map(|c| n.cross(c.1).unit())
+    }
+
+    fn place(&self, i: u32) -> V3 {
+        if self.pinned.contains(&i) {
+            self.m.v[i as usize]
+        } else {
+            self.moved(i, &self.around[&i])
         }
     }
 
@@ -635,20 +1032,29 @@ impl<'a> Builder<'a> {
         if let Some(&v) = self.vertex_of.get(&i) {
             return v;
         }
-        let q = if self.pinned.contains(&i) { self.m.v[i as usize] } else { self.moved(i, &self.around[&i]) };
-        self.out.vertices.push(q);
+        self.out.vertices.push(self.place(i));
         self.vertex_of.insert(i, self.out.vertices.len() - 1);
         self.out.vertices.len() - 1
     }
 
     /// Does the curve stay on its surfaces between the mesh vertices?
+    /// Precision of a contour on the given surfaces.
+    fn tol_on(&self, on: &[&Surface]) -> f64 {
+        on.iter().map(|s| s.slack).fold(self.p.tol, f64::max)
+    }
+
+    fn edge_on(&self, on: &[&Surface]) -> f64 {
+        self.edge_tol.max(2.0 * self.tol_on(on))
+    }
+
     fn lies_on(&self, c: &Curve, on: &[&Surface], n: usize) -> bool {
         let is_line = matches!(c, Curve::Line { .. });
+        let edge = self.edge_on(on);
         let on: Vec<_> = on.iter().filter(|s| s.curved() || !is_line || self.p.loose).collect();
         let k = (2 * n + 1).min(33);
         (0..k).all(|i| {
             let p = c.at((i as f64 + 0.5) / k as f64);
-            on.iter().all(|s| s.dist(p) <= self.edge_tol)
+            on.iter().all(|s| s.dist(p) <= edge)
         })
     }
 
@@ -677,15 +1083,16 @@ impl<'a> Builder<'a> {
 
     /// Extra points on the intersection between the mesh vertices.  Where the
     /// surfaces do not meet exactly the best compromise is taken.
-    fn refined(&self, pts: &[V3], on: &[&Surface]) -> Option<Vec<V3>> {
+    fn refined(&self, pts: &[V3], on: &[&Surface], parts: usize) -> Option<Vec<V3>> {
         let mut out = Vec::with_capacity(4 * pts.len());
         for w in pts.windows(2) {
             out.push(w[0]);
             let l = (w[1] - w[0]).norm();
-            for k in 1..4 {
-                let a = w[0] + (w[1] - w[0]) * (0.25 * k as f64);
-                let (q, rest) = project(a, on, self.p.noise);
-                if rest <= self.p.tol && (q - a).norm() <= 0.4 * l {
+            for k in 1..parts {
+                let a = w[0] + (w[1] - w[0]) * (k as f64 / parts as f64);
+                let q = self.placed(a, on);
+                let rest = on.iter().map(|s| s.dist(q)).fold(0.0, f64::max);
+                if rest <= self.tol_on(on) && (q - a).norm() <= 0.4 * l {
                     out.push(q);
                 } else if !self.p.loose {
                     return None;
@@ -722,8 +1129,9 @@ impl<'a> Builder<'a> {
             for i in if closed { 0..m } else { 1..m } {
                 let (a, b) = (old[if i == 0 { m - 1 } else { i - 1 }], old[i + 1]);
                 let t = old[i] * 0.4 + (a + b) * 0.3;
-                let (t, rest) = project(t, on, self.p.noise);
-                if rest <= self.p.tol && (t - pts[i]).norm() <= reach {
+                let t = self.placed(t, on);
+                let rest = on.iter().map(|s| s.dist(t)).fold(0.0, f64::max);
+                if rest <= if self.m.grid > 0.0 { 3.0 } else { 1.0 } * self.tol_on(on) && (t - pts[i]).norm() <= reach {
                     q[i] = t;
                 }
             }
@@ -734,8 +1142,9 @@ impl<'a> Builder<'a> {
         q
     }
 
-    /// Removes back steps of a jagged contour; the end points stay.
-    fn straightened(&self, pts: &[V3], closed: bool) -> Vec<V3> {
+    /// Removes back steps of a jagged contour; the end points stay.  The
+    /// direction is taken over `span` points to either side.
+    fn straightened(&self, pts: &[V3], closed: bool, span: isize) -> Vec<V3> {
         let n = pts.len();
         let mean = pts.windows(2).map(|w| (w[1] - w[0]).norm()).sum::<f64>() / (n - 1) as f64;
         let m = n - 1;
@@ -748,7 +1157,7 @@ impl<'a> Builder<'a> {
         };
         let mut out = vec![pts[0]];
         for i in 1..m {
-            let t = (at(i as isize + 4) - at(i as isize - 4)).unit();
+            let t = (at(i as isize + span) - at(i as isize - span)).unit();
             if (pts[i] - out[out.len() - 1]).dot(t) > 0.3 * mean {
                 out.push(pts[i]);
             }
@@ -761,14 +1170,103 @@ impl<'a> Builder<'a> {
         out
     }
 
+    /// Points in their order along the intersection of two surfaces.
+    ///
+    /// The last vertices before an edge form a jagged line, so their projections
+    /// may step back.  The direction of the intersection is that of the cross
+    /// product of both normals, with the same sign everywhere.
+    fn advancing(&self, pts: &[V3], on: &[&Surface]) -> Option<Vec<V3>> {
+        let [a, b] = on else { return None };
+        let mut along: Vec<V3> = pts.iter().map(|&p| self.along(p, a, b)).collect::<Option<_>>()?;
+        if a.eval(pts[0]).1.cross(b.eval(pts[0]).1).norm() < 0.2 {
+            // the line of contact has no sign of its own
+            for i in 1..along.len() {
+                if along[i].dot(along[i - 1]) < 0.0 {
+                    along[i] = -along[i];
+                }
+            }
+        }
+        let total: f64 = pts.windows(2).zip(&along).map(|(w, t)| (w[1] - w[0]).dot(*t)).sum();
+        let step = 0.15 * self.m.grid;
+        let go = |i: usize, j: usize| (pts[j] - pts[i]).dot(along[i]) * total.signum();
+        let last = pts.len() - 1;
+        let mut keep = vec![0];
+        for i in 1..last {
+            if go(keep[keep.len() - 1], i) > step {
+                keep.push(i);
+            }
+        }
+        while keep.len() > 1 && go(keep[keep.len() - 1], last) <= step {
+            keep.pop();
+        }
+        keep.push(last);
+        Some(keep.into_iter().map(|i| pts[i]).collect())
+    }
+
+    /// One cubic from point to point, with the exact direction of the
+    /// intersection.  A defect at one place does not spread along the contour.
+    fn stepwise(&self, pts: &[V3], on: &[&Surface], closed: bool, reach: f64) -> Option<Vec<Curve>> {
+        if on.len() != 2 {
+            return None;
+        }
+        let exact = self.advancing(pts, on).and_then(|q| {
+            let along = q.iter().map(|&p| self.along(p, on[0], on[1])).collect::<Option<Vec<V3>>>()?;
+            Some((q, along))
+        });
+        let (q, along) = match exact {
+            Some(e) => e,
+            None if pts.len() < 3 => return None,
+            None => {
+                // Hardly any angle between the surfaces: the points themselves
+                // give the direction, on the common tangent plane.
+                let q = self.refined(&self.straightened(&self.relaxed(pts, on, closed, 1.7 * reach), closed, 2), on, 2)?;
+                let n = q.len();
+                let step = |i: usize| q[i + 1] - q[i];
+                let along = (0..n)
+                    .map(|i| {
+                        let (a, b) = match i {
+                            0 if closed => (step(n - 2), step(0)),
+                            0 => (step(0), step(0)),
+                            i if i + 1 == n && closed => (step(n - 2), step(0)),
+                            i if i + 1 == n => (step(n - 2), step(n - 2)),
+                            _ => (step(i - 1), step(i)),
+                        };
+                        let (la, lb) = (a.norm().max(1e-300), b.norm().max(1e-300));
+                        // direction of the parabola through three points
+                        let t = a * (lb / la) + b * (la / lb);
+                        let k = on[0].eval(q[i]).1;
+                        (t - k * t.dot(k)).unit()
+                    })
+                    .collect();
+                (q, along)
+            }
+        };
+        let piece = |i: usize| {
+            let (a, b) = (q[i], q[i + 1]);
+            let u = (b - a).norm();
+            let t = |k: usize| if along[k].dot(b - a) < 0.0 { -along[k] } else { along[k] };
+            let (s, e) = (t(i), t(i + 1));
+            // a bend as narrow as the grid turns by a radian from point to point
+            if s.dot(b - a) < 0.2 * u || e.dot(b - a) < 0.2 * u {
+                return Curve::Line { a, b };
+            }
+            let nodes = vec![Node { p: a.0, t: s.0, u: 0.0 }, Node { p: b.0, t: e.0, u }];
+            Curve::Spline(Spline { nodes, closed: false })
+        };
+        Some((0..q.len() - 1).filter(|&i| q[i] != q[i + 1]).map(piece).collect())
+    }
+
     /// Curves of one contour, the most special description first.
     fn fit(&self, pts: &[V3], on: &[&Surface], closed: bool, reach: f64, smooth: bool) -> Vec<Curve> {
         let n = pts.len();
         let step = 1.6 * self.p.max_angle;
-        let tight = Fit { tol: self.edge_tol, back: 0.0, step };
+        let edge = self.edge_on(on);
+        let tight = Fit { tol: edge, back: 0.0, step };
         let curved = on.iter().any(|s| s.curved());
         // where the surfaces touch tangentially the contour may move sideways
+        let sorted = if self.p.loose && self.m.grid > 0.0 && n > 2 { self.advancing(pts, on) } else { None };
         let glancing = on.len() == 2
+            && sorted.is_none()
             && smooth
             && self.p.loose
             && pts.iter().filter(|&&p| on[0].eval(p).1.dot(on[1].eval(p).1).abs() > 0.97).count() * 2 > n;
@@ -784,20 +1282,24 @@ impl<'a> Builder<'a> {
             pts
         };
         let rough: Vec<V3>;
-        let pts = if self.p.loose && n > 4 {
-            rough = self.straightened(pts, closed);
+        let pts = if self.p.loose && (n > 4 || self.m.grid > 0.0 && n > 2) {
+            rough = sorted.unwrap_or_else(|| self.straightened(pts, closed, 4));
             &rough[..]
         } else {
             pts
         };
+        // sideways freedom must not tear the contour off its corners
+        let joined = |c: &Curve| {
+            closed || (c.at(0.0) - pts[0]).norm().max((c.at(1.0) - pts[pts.len() - 1]).norm()) <= edge
+        };
         for &f in &fits {
             if !closed {
-                if let Some(c) = curve::line(pts, f).filter(|c| self.lies_on(c, on, n)) {
+                if let Some(c) = curve::line(pts, f).filter(|c| joined(c) && self.lies_on(c, on, n)) {
                     return vec![c];
                 }
             }
             if curved {
-                if let Some(c) = self.rotational(pts, on, f, closed) {
+                if let Some(c) = self.rotational(pts, on, f, closed).filter(joined) {
                     return vec![c];
                 }
             }
@@ -809,12 +1311,12 @@ impl<'a> Builder<'a> {
             // smooth sideways as far as both surfaces allow it
             let f = fits[1];
             for (c, need) in [(curve::circle(pts, f, closed), 5), (curve::ellipse(pts, f, closed), 9)] {
-                if let Some(c) = c.filter(|c| n >= need && self.lies_on(c, on, n)) {
+                if let Some(c) = c.filter(|c| n >= need && joined(c) && self.lies_on(c, on, n)) {
                     return vec![c];
                 }
             }
             let mut t = reach;
-            while t > self.p.tol && pts.len() > 3 {
+            while t > self.tol_on(on) && pts.len() > 3 {
                 let c = curve::spline(pts, closed, t);
                 if self.lies_on(&c, on, n) && follows(&c, pts, reach) {
                     return vec![c];
@@ -822,7 +1324,7 @@ impl<'a> Builder<'a> {
                 t *= 0.6;
             }
         }
-        let fine = self.refined(pts, on);
+        let fine = self.refined(pts, on, 4);
         for ell in [false, true] {
             for q in [Some(pts), fine.as_deref()].into_iter().flatten() {
                 let c = match (ell, q.len()) {
@@ -868,7 +1370,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `care` reduces the freedom: 1 no smoothing, 2 polyline, 3 mesh vertices.
-    fn edges_of(&mut self, ch: &Chain, care: u8) -> Vec<usize> {
+    fn curves_of(&self, ch: &Chain, care: u8) -> Vec<Curve> {
         let mut ids = ch.sig.clone();
         ids.dedup();
         let on: Vec<&Surface> = ids.iter().map(|&r| &self.surf[r as usize]).collect();
@@ -876,36 +1378,45 @@ impl<'a> Builder<'a> {
         let n = ch.seq.len();
         if !ch.ring && n == 2 && !curved {
             // by far the most frequent case in unrecognised areas
-            let (a, b) = (self.vertex(ch.seq[0]), self.vertex(ch.seq[1]));
-            let c = Curve::Line { a: self.out.vertices[a], b: self.out.vertices[b] };
-            return vec![self.edge(a, b, c)];
+            return vec![Curve::Line { a: self.place(ch.seq[0]), b: self.place(ch.seq[1]) }];
         }
         // the ring around a single crumb would collapse on the intersection
-        let care = if self.p.loose && ch.ring && n <= 5 { 3 } else { care };
+        let care = if self.p.loose && self.m.grid == 0.0 && ch.ring && n <= 5 { 3 } else { care };
         let mut pts: Vec<V3> = ch.seq.iter().map(|&i| if care < 3 { self.moved(i, &ids) } else { self.m.v[i as usize] }).collect();
-        let ends = (!ch.ring).then(|| (self.vertex(ch.seq[0]), self.vertex(ch.seq[n - 1])));
-        if let Some((a, b)) = ends {
-            pts[0] = self.out.vertices[a];
-            pts[n - 1] = self.out.vertices[b];
+        if !ch.ring {
+            (pts[0], pts[n - 1]) = (self.place(ch.seq[0]), self.place(ch.seq[n - 1]));
         }
         let reach = ch.seq.iter().map(|&i| self.reach(i)).sum::<f64>() / n as f64;
         let mut curves = if care < 2 {
             self.fit(&pts, &on, ch.seq[0] == ch.seq[n - 1], 0.6 * reach, care == 0)
         } else {
-            pts.windows(2).filter(|w| w[0] != w[1]).map(|w| Curve::Line { a: w[0], b: w[1] }).collect()
+            let short = if care == 2 && curved && self.m.grid > 0.0 {
+                self.stepwise(&pts, &on, ch.seq[0] == ch.seq[n - 1], 0.6 * reach)
+            } else {
+                None
+            };
+            short.unwrap_or_else(|| {
+                pts.windows(2).filter(|w| w[0] != w[1]).map(|w| Curve::Line { a: w[0], b: w[1] }).collect()
+            })
         };
         if curves.is_empty() {
             // projection collapsed a tiny contour: keep its mesh edges
             let mut raw: Vec<V3> = ch.seq.iter().map(|&i| self.m.v[i as usize]).collect();
-            if ends.is_some() {
+            if !ch.ring {
                 (raw[0], raw[n - 1]) = (pts[0], pts[n - 1]);
             }
             curves = raw.windows(2).map(|w| Curve::Line { a: w[0], b: w[1] }).collect();
         }
-        let (first, last) = ends.unwrap_or_else(|| {
+        curves
+    }
+
+    fn edges_of(&mut self, ch: &Chain, curves: Vec<Curve>) -> Vec<usize> {
+        let (first, last) = if ch.ring {
             self.out.vertices.push(curves[0].at(0.0));
             (self.out.vertices.len() - 1, self.out.vertices.len() - 1)
-        });
+        } else {
+            (self.vertex(ch.seq[0]), self.vertex(ch.seq[ch.seq.len() - 1]))
+        };
         let k = curves.len();
         let mut a = first;
         let mut out = Vec::with_capacity(k);
@@ -972,7 +1483,6 @@ impl<'a> Builder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spline::Spline;
 
     fn polygon(p: &[[f64; 2]]) -> Brep {
         let v: Vec<V3> = p.iter().map(|p| V3([p[0], p[1], 0.0])).collect();
@@ -1010,8 +1520,20 @@ mod tests {
             b
         };
         let b = face(1.0);
-        assert_eq!(b.crossings(std::slice::from_ref(&s)), [0, 2]);
-        assert!(face(-1.0).crossings(&[s]).is_empty());
+        assert_eq!(b.crossings(&[&b.faces[0]], std::slice::from_ref(&s)), [0, 2]);
+        let b = face(-1.0);
+        assert!(b.crossings(&[&b.faces[0]], &[s]).is_empty());
+    }
+
+    #[test]
+    fn contour_running_the_wrong_way_round_is_found() {
+        let b = polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]]);
+        let area = |a: f64, z: f64| (a, V3([0.0, 0.0, z]));
+        assert!(!b.turned(&b.faces[0], area(12.0, 12.0)));
+        assert!(!b.turned(&b.faces[0], area(11.0, 9.0)));
+        assert!(b.turned(&b.faces[0], area(12.0, -12.0)));
+        // a closed surface has no vector area to compare
+        assert!(!b.turned(&b.faces[0], area(100.0, -12.0)));
     }
 
     #[test]

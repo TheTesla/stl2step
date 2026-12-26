@@ -1,8 +1,8 @@
 //! General surfaces: sweeps along rigid motions and freeform height fields.
 
-use crate::linalg::{band_solve, Sym3, V3};
+use crate::linalg::{band_solve, solve, Sym3, V3};
 use crate::mesh::{Mesh, NONE};
-use crate::segment::{by_area, orientation, Facets, Params, Patch};
+use crate::segment::{by_area, has_evidence, is_member, orientation, Facets, Params, Patch};
 use crate::spline::{order_points, Spline};
 use crate::surface::{cubic, motion_axis, HeightField, Surface, *};
 use rayon::prelude::*;
@@ -24,6 +24,85 @@ fn section(s: &Surface, pts: &[V3]) -> Vec<[f64; 2]> {
             }
         })
         .collect()
+}
+
+/// Improves the motion of a swept surface with a free profile.
+///
+/// Fitting profile and motion in turns converges slowly, because the profile
+/// takes over a part of the misalignment.  Here the profile is eliminated: any
+/// distance that depends on the position along the profile only may be
+/// corrected by the profile, so just the disagreement of points with the same
+/// position counts (variable projection).  Too few points per position leave
+/// no choice but the alternation.
+fn aligned(mut s: Surface, pts: &[V3], size: f64, rounds: usize) -> Surface {
+    const BIN: usize = 12;
+    let Some(prof) = s.profile.clone() else { return s };
+    let n = 6 + s.kind.shapes();
+    if pts.len() < 20 * BIN {
+        return s.refine(pts, size, rounds, 0.0);
+    }
+    // rows: position, distance, derivatives; the linear trend along each bin
+    // of the profile is taken out
+    let rows = |s: &Surface| -> Vec<[f64; 10]> {
+        let q = section(s, pts);
+        let mut r: Vec<(f64, [f64; 10])> = (0..pts.len())
+            .into_par_iter()
+            .map(|i| {
+                let (d, g) = s.gradient(pts[i], size);
+                let mut r = [0.0; 10];
+                r[0] = d;
+                r[1..].copy_from_slice(&g);
+                (prof.foot(q[i][0], q[i][1]), r)
+            })
+            .collect();
+        r.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for b in r.chunks_mut(BIN) {
+            let k = b.len() as f64;
+            let u = b.iter().map(|e| e.0).sum::<f64>() / k;
+            let uu = b.iter().map(|e| (e.0 - u).powi(2)).sum::<f64>();
+            for c in 0..10 {
+                let mean = b.iter().map(|e| e.1[c]).sum::<f64>() / k;
+                let slope = b.iter().map(|e| (e.0 - u) * e.1[c]).sum::<f64>() / (uu + 1e-300);
+                b.iter_mut().for_each(|e| e.1[c] -= mean + slope * (e.0 - u));
+            }
+        }
+        r.into_iter().map(|e| e.1).collect()
+    };
+    let cost = |r: &[[f64; 10]]| r.iter().map(|r| r[0] * r[0]).sum::<f64>();
+    let mut r = rows(&s);
+    for _ in 0..8 {
+        let mut a = vec![0.0; n * n];
+        let mut b = vec![0.0; n];
+        for r in &r {
+            for i in 0..n {
+                b[i] -= r[1 + i] * r[0];
+                for j in 0..n {
+                    a[i * n + j] += r[1 + i] * r[1 + j];
+                }
+            }
+        }
+        let tr: f64 = (0..n).map(|i| a[i * n + i]).sum();
+        let old = cost(&r);
+        let next = [1e-8, 1e-5, 1e-3].iter().find_map(|&lam| {
+            let (mut m, mut d) = (a.clone(), b.clone());
+            for i in 0..n {
+                m[i * n + i] += lam * tr;
+            }
+            if !solve(&mut m, &mut d) {
+                return None;
+            }
+            let t = s.moved(&d, size);
+            let q = rows(&t);
+            (cost(&q) < old).then_some((t, q))
+        });
+        let Some((t, q)) = next else { break };
+        let done = cost(&q) > 0.9 * old;
+        (s, r) = (t, q);
+        if done {
+            break;
+        }
+    }
+    s
 }
 
 /// Drops ordered points beside the line most of their neighbours lie on.
@@ -67,6 +146,12 @@ fn drop_outliers(q: Vec<[f64; 2]>, tol: f64) -> (Vec<[f64; 2]>, f64) {
 /// some points do not belong to the sweep.
 fn fit_profile(s: &Surface, pts: &[V3], tol: f64, rough: bool, most: usize) -> Option<Spline<2>> {
     let mut q = section(s, pts);
+    if q.len() > 5000 && !rough {
+        // Vertices repeat the points of an exact profile.  Skipping some would
+        // lose points, so equal ones are taken once.
+        let mut seen = std::collections::HashSet::new();
+        q.retain(|q| seen.insert(q.map(|x| (2.0 * x / tol).round() as i64)));
+    }
     if q.len() > 5000 {
         let step = q.len() / 5000 + 1;
         q = q.into_iter().step_by(step).collect();
@@ -77,7 +162,8 @@ fn fit_profile(s: &Surface, pts: &[V3], tol: f64, rough: bool, most: usize) -> O
         r[1] - r[0]
     };
     let cells = (ext(0).hypot(ext(1)) / (3.0 * tol)).clamp(40.0, 300.0) as usize;
-    let (mut q, closed, distinct) = order_points(&q, cells)?;
+    let o = order_points(&q, cells);
+    let (mut q, closed, distinct) = o?;
     if distinct < 5 {
         return None;
     }
@@ -208,7 +294,7 @@ fn normal_spread(m: &Mesh, tris: &[u32]) -> ([f64; 3], [V3; 3]) {
 }
 
 /// Candidate motions of a patch.
-fn motions(m: &Mesh, tris: &[u32], on: &[bool; 11]) -> Vec<Motion> {
+fn motions(m: &Mesh, tris: &[u32], on: &[bool; 12]) -> Vec<Motion> {
     let (cen, nrm) = (pick(tris, &m.centroid, 3000), pick(tris, &m.smooth, 3000));
     let mid = cen.iter().fold(V3::ZERO, |a, &b| a + b) / cen.len() as f64;
     let (w, v) = normal_spread(m, tris);
@@ -321,7 +407,7 @@ fn polish_at(mut s: Surface, pts: &[V3], size: f64, tol: f64) -> Option<Surface>
             let lim = (4.0 * *d.select_nth_unstable_by(m, f64::total_cmp).1).max(2.0 * tol);
             let mut keep = all.iter().map(|&d| d <= lim);
             wide.retain(|_| keep.next().unwrap());
-            s = s.refine(&wide, size, 6, 0.0);
+            s = aligned(s, &wide, size, 6);
         }
     }
     (good > 2).then_some(s)
@@ -357,10 +443,57 @@ fn grow_motion(seed: u32, mut k: Motion, m: &Mesh, free: &[bool], p: &Params) ->
     finish(seed, k, tris, false, m, free, p)
 }
 
+/// Vertices that describe a patch.  Those on its border also belong to the
+/// neighbour, for example to a fillet, and would bend the profile there.
+/// Patches of few rows consist of border only.  In a CAD mesh the vertices of
+/// the border are exact points of both surfaces, and none can be spared.
+fn core(m: &Mesh, tris: &[u32]) -> Vec<V3> {
+    let all = m.points(tris);
+    if m.grid == 0.0 {
+        return all;
+    }
+    let own: std::collections::HashSet<u32> = tris.iter().copied().collect();
+    let inner = m.inner(tris, |j| own.contains(&(j as u32)));
+    if 2 * inner.len() >= all.len() { inner } else { all }
+}
+
+/// Vertices from deep inside a patch, as deep as they still show the whole
+/// profile.
+///
+/// A smooth blend leaves the sweep so slowly that several rows of it agree
+/// with the motion.  A sweep repeats its profile, so rows at the border can be
+/// given up as long as others show the same part of the profile.
+fn deep(m: &Mesh, s: &Surface, tris: &[u32]) -> Vec<V3> {
+    let mut best = core(m, tris);
+    if m.grid == 0.0 {
+        return best;
+    }
+    let edge = (tris.iter().map(|&i| m.area[i as usize]).sum::<f64>() / tris.len() as f64 * 4.0 / 3f64.sqrt()).sqrt();
+    let cells = |pts: &[V3]| -> std::collections::HashSet<[i64; 2]> {
+        section(s, pts).iter().map(|q| q.map(|x| (x / edge).floor() as i64)).collect()
+    };
+    let whole = cells(&m.points(tris));
+    let mut own: std::collections::HashSet<u32> = tris.iter().copied().collect();
+    for _ in 0..8 {
+        let left: Vec<u32> = (own.iter().copied())
+            .filter(|&i| m.t[i as usize].iter().all(|&v| m.around(v as usize).iter().all(|j| own.contains(j))))
+            .collect();
+        let pts = m.points(&left);
+        let seen = cells(&pts);
+        let shown = |c: &[i64; 2]| (-1..=1).any(|i| (-1..=1).any(|j| seen.contains(&[c[0] + i, c[1] + j])));
+        if left.len() < 12 || !whole.iter().all(shown) {
+            break;
+        }
+        best = pts;
+        own = left.into_iter().collect();
+    }
+    best
+}
+
 /// Fits the profile to the triangles that agree with the motion and grows the
 /// surface over everything on it.  With `known` the motion is already precise.
 /// Number of distinct points of the section.
-fn positions(s: &Surface, pts: &[V3], tol: f64) -> usize {
+pub fn positions(s: &Surface, pts: &[V3], tol: f64) -> usize {
     let mut cells: Vec<[i64; 2]> = section(s, pts).iter().map(|q| q.map(|x| (x / (4.0 * tol)).round() as i64)).collect();
     cells.sort_unstable();
     cells.dedup();
@@ -370,14 +503,22 @@ fn positions(s: &Surface, pts: &[V3], tol: f64) -> usize {
 /// Alternates profile and motion fits without any outlier rejection.
 fn polish_exact(mut s: Surface, pts: &[V3], size: f64, tol: f64) -> Surface {
     let mut any = false;
-    for relax in [30.0, 8.0, 2.0, 1.0, 1.0] {
+    // any first profile will do to improve the motion, which then allows a
+    // better one
+    for relax in [30.0, 120.0, 500.0, 2000.0, 30.0, 8.0, 2.0, 1.0, 1.0] {
+        if any && relax > 30.0 {
+            continue;
+        }
+        if relax > 30.0 && relax * tol > 0.02 * size {
+            continue;
+        }
         match fit_profile(&s, pts, relax * tol, false, 160) {
             Some(p) => s.profile = Some(Arc::new(p)),
-            None if any => break,
+            None if any && relax < 30.0 => break,
             None => continue,
         }
         any = true;
-        s = s.refine(pts, size, 4, 0.0);
+        s = aligned(s, pts, size, 4);
     }
     s
 }
@@ -396,19 +537,107 @@ fn settle(mut s: Surface, pts: &[V3], seed: u32, known: bool, rough: bool, m: &M
         if tris.len() < 12 {
             break;
         }
-        pts = m.points(&tris);
+        pts = core(m, &tris);
         stages.push((s.clone(), tris));
         if !known {
             let few: Vec<V3> = pts.iter().copied().step_by(pts.len() / 2500 + 1).collect();
-            s = s.refine(&few, m.size, 5, 0.0);
+            s = aligned(s, &few, m.size, 5);
         }
     }
     stages
 }
 
+/// The most precise description that does not lose a part of the surface;
+/// vertices of some meshes are less exact than their number format.
+fn precise(stages: &[Patch]) -> Option<usize> {
+    let most = stages.iter().map(|g| g.1.len()).max()?;
+    stages.iter().rposition(|g| 10 * g.1.len() >= 9 * most)
+}
+
+/// Surface of closed form with the motion of a sweep: a straight profile gives
+/// a cylinder, cone or plane, a circular one a torus, sphere or cylinder.
+fn closed_form(s: &Surface, m: &Mesh, tris: &[u32], p: &Params) -> Option<Patch> {
+    let pts = m.points(tris);
+    let few: Vec<V3> = pts.iter().copied().step_by(pts.len() / 2000 + 1).collect();
+    let q = section(s, &few);
+    let n = q.len() as f64;
+    let mean = [0, 1].map(|k| q.iter().map(|q| q[k]).sum::<f64>() / n);
+    let size = q.iter().map(|q| crate::spline::dist(q, &mean)).fold(0.0, f64::max);
+    let near = 8.0 * p.tol + 0.02 * size;
+    let mut tries: Vec<Surface> = Vec::new();
+    let mut offer = |kind: Kind, c: V3, z: V3, shape: [f64; 3]| {
+        if p.enabled[kind as usize] {
+            let mut t = Surface::new(kind, c, z);
+            t.s = shape;
+            tries.push(t);
+        }
+    };
+    // direction of the largest extent
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for q in &q {
+        let d = [q[0] - mean[0], q[1] - mean[1]];
+        (xx, xy, yy) = (xx + d[0] * d[0], xy + d[0] * d[1], yy + d[1] * d[1]);
+    }
+    let w = 0.5 * (2.0 * xy).atan2(xx - yy);
+    let (e, f) = ([w.cos(), w.sin()], [-w.sin(), w.cos()]);
+    let straight = q.iter().all(|q| ((q[0] - mean[0]) * f[0] + (q[1] - mean[1]) * f[1]).abs() <= near);
+    // circle by linear least squares relative to the mean
+    let mut a = [0.0; 9];
+    let mut b = [0.0; 3];
+    for q in &q {
+        let r = [(q[0] - mean[0]) / size, (q[1] - mean[1]) / size, 1.0];
+        for i in 0..3 {
+            b[i] += r[i] * (r[0] * r[0] + r[1] * r[1]);
+            for j in 0..3 {
+                a[3 * i + j] += r[i] * r[j];
+            }
+        }
+    }
+    let circle = solve(&mut a, &mut b).then(|| {
+        let c = [0.5 * b[0], 0.5 * b[1]];
+        ([mean[0] + size * c[0], mean[1] + size * c[1]], size * (b[2] + c[0] * c[0] + c[1] * c[1]).max(0.0).sqrt())
+    });
+    let circle = circle.filter(|(c, r)| q.iter().all(|q| (crate::spline::dist(q, c) - r).abs() <= near));
+    if s.kind == Revolution {
+        if straight {
+            if e[1].abs() < 0.02 {
+                offer(Plane, s.c + s.z * mean[1], s.z, [0.0; 3]);
+            }
+            if e[0].abs() < 0.02 {
+                offer(Cylinder, s.c + s.z * mean[1], s.z, [mean[0], 0.0, 0.0]);
+            }
+            if e[0].abs() > 1e-6 && e[1].abs() > 1e-6 {
+                offer(Cone, s.c + s.z * mean[1], s.z, [mean[0], (e[0] / e[1]).atan(), 0.0]);
+            }
+        }
+        if let Some((c, r)) = circle {
+            if c[0].abs() <= 8.0 * near {
+                offer(Sphere, s.c + s.z * c[1], s.z, [r, 0.0, 0.0]);
+            }
+            offer(Torus, s.c + s.z * c[1], s.z, [c[0], r, 0.0]);
+        }
+    } else if s.kind == Extrusion {
+        if straight {
+            offer(Plane, s.c + s.x * mean[0] + s.y * mean[1], s.x * f[0] + s.y * f[1], [0.0; 3]);
+        }
+        if let Some((c, r)) = circle {
+            offer(Cylinder, s.c + s.x * c[0] + s.y * c[1], s.z, [r, 0.0, 0.0]);
+        }
+    }
+    tries.into_iter().find_map(|mut t| {
+        if !t.valid(5.0 * m.size) {
+            return None;
+        }
+        t = if t.kind == Plane { crate::surface::plane(&pts) } else { t.refine(&few, m.size, 25, p.tol) };
+        t.sign = orientation(&t, m, tris);
+        let own: Vec<u32> = tris.iter().copied().filter(|&i| is_member(&t, m, i as usize, p.tol, p.max_angle)).collect();
+        (t.valid(m.size) && 20 * own.len() >= 19 * tris.len() && has_evidence(&t, m, &own, p.tol)).then_some((t, own))
+    })
+}
+
 fn finish(seed: u32, k: Motion, tris: Vec<u32>, known: bool, m: &Mesh, free: &[bool], p: &Params) -> Option<Patch> {
     let mut s = Surface::new(k.kind, k.p, k.d);
-    let mut pts = m.points(&tris);
+    let mut pts = core(m, &tris);
     // reference point in the middle of the patch
     let z = pts.iter().map(|&q| s.local(q)[2]).sum::<f64>() / pts.len() as f64;
     if k.kind != Extrusion {
@@ -420,31 +649,47 @@ fn finish(seed: u32, k: Motion, tris: Vec<u32>, known: bool, m: &Mesh, free: &[b
         }
         s.s[0] = 1.0 / k.h;
     }
+    pts = deep(m, &s, &tris);
     // clean meshes of few exact rings first, there every point counts
     let whole = tris.len();
     let mut stages = if known {
-        Vec::new()
+        settle(s.clone(), &pts, seed, true, false, m, free, p)
     } else {
         let few: Vec<V3> = pts.iter().copied().step_by(pts.len() / 2500 + 1).collect();
         settle(polish_exact(s.clone(), &few, m.size, p.tol), &pts, seed, false, false, m, free, p)
     };
     // every profile point belongs to several vertices there
     let clean = |g: &Patch| 10 * g.1.len() >= 9 * whole && 3 * positions(&g.0, &m.points(&g.1), p.tol) <= 2 * m.points(&g.1).len();
-    if !stages.last().is_some_and(clean) {
+    if !precise(&stages).is_some_and(|i| clean(&stages[i])) {
         if !known {
-            s = polish(s, &pts, m.size, p.tol)?;
-            // blends at the ends would spoil the profile
-            pts.retain(|&q| s.dist(q) <= 6.0 * p.tol);
+            match polish(s.clone(), &pts, m.size, p.tol) {
+                Some(t) => s = t,
+                None if stages.is_empty() => return None,
+                None => {}
+            }
+            if s.profile.is_some() {
+                // blends at the ends would spoil the profile
+                pts.retain(|&q| s.dist(q) <= 6.0 * p.tol);
+            }
             if pts.len() < 12 {
                 return None;
             }
         }
-        stages = settle(s, &pts, seed, known, true, m, free, p);
+        // without the rejection of outliers the surface may still be larger
+        let count = |g: &[Patch]| precise(g).map_or(0, |i| g[i].1.len());
+        let robust = settle(s, &pts, seed, known, true, m, free, p);
+        if count(&robust) >= count(&stages) {
+            stages = robust;
+        }
     }
-    // the most precise description that does not lose a part of the surface;
-    // vertices of some meshes are less exact than their number format
-    let most = stages.iter().map(|g| g.1.len()).max()?;
-    let (mut s, tris) = stages.into_iter().rev().find(|g| 10 * g.1.len() >= 9 * most)?;
+    let i = precise(&stages)?;
+    let (mut s, mut tris) = stages.swap_remove(i);
+    // The profile is an approximation; a stretch that misses the tolerance by
+    // a little would leave a gap in the surface.
+    let wide = members(&s, m, seed, free, 2.0 * p.tol, p.max_angle);
+    if wide.len() > tris.len() {
+        tris = wide;
+    }
     let pts = m.points(&tris);
     s.sign = orientation(&s, m, &tris);
     // a sweep must repeat its profile, otherwise any patch would qualify
@@ -457,7 +702,10 @@ fn finish(seed: u32, k: Motion, tris: Vec<u32>, known: bool, m: &Mesh, free: &[b
         (Revolution, true) => 80,
         _ => 12,
     };
-    (pts.len() >= 2 * n && tris.len() >= least).then_some((s, tris))
+    if pts.len() < 2 * n || tris.len() < least {
+        return None;
+    }
+    closed_form(&s, m, &tris, p).or(Some((s, tris)))
 }
 
 /// Motions that many triangles of the whole part agree with.
@@ -465,7 +713,7 @@ fn finish(seed: u32, k: Motion, tris: Vec<u32>, known: bool, m: &Mesh, free: &[b
 /// Threads and turned shapes are often interrupted, and single pieces are too
 /// small to reveal the axis.  Local patches propose motions; then only the
 /// triangles that agree better and better take part in the estimate.
-fn common_motions(m: &Mesh, free: &[bool], p: &Params) -> Vec<Motion> {
+fn common_motions(m: &Mesh, free: &[bool], known: &[V3], p: &Params) -> Vec<Motion> {
     let ids: Vec<u32> = (0..m.t.len() as u32).filter(|&i| free[i as usize]).collect();
     if ids.len() < 50 {
         return Vec::new();
@@ -485,6 +733,12 @@ fn common_motions(m: &Mesh, free: &[bool], p: &Params) -> Vec<Motion> {
         })
         .collect();
     start.extend(motions(m, &sample, &p.enabled));
+    if p.enabled[Extrusion as usize] && m.grid > 0.0 {
+        // walls stand on the planes of a part and run along its axes; between
+        // blends at both ends a patch does not show that by itself
+        let mid = sample.iter().fold(V3::ZERO, |a, &i| a + m.centroid[i as usize]) / sample.len() as f64;
+        start.extend(known.iter().map(|&d| Motion { kind: Extrusion, p: mid, d, h: 0.0 }));
+    }
     let mut found: Vec<(usize, Motion)> = start
         .into_par_iter()
         .filter_map(|mut k| {
@@ -615,6 +869,161 @@ fn branches(k: Motion, m: &Mesh, tris: Vec<u32>, share: f64) -> Vec<Vec<u32>> {
     out
 }
 
+/// Walls along a known direction on a mesh whose vertices are exact.
+///
+/// The vertices of such a wall stand in columns, and triangles connect every
+/// column with the next one.  That gives the profile with its order, however
+/// strongly it is curved: where the mesh is as coarse as a bend, neighbouring
+/// facets look like a crease.  A real corner shows up in the profile itself:
+/// there a point is off the curve through its neighbours.
+fn walls(d: V3, m: &Mesh, todo: &mut [bool], p: &Params, out: &mut Vec<Patch>) {
+    if m.grid == 0.0 || !p.enabled[Extrusion as usize] {
+        return;
+    }
+    let mid = m.v.iter().fold(V3::ZERO, |a, &b| a + b) / m.v.len() as f64;
+    let mut s = Surface::new(Extrusion, mid, d);
+    let along = |i: usize| {
+        let t = m.tri(i);
+        let l = (0..3).map(|k| (t[k] - t[(k + 1) % 3]).norm()).fold(0.0, f64::max);
+        m.normal[i].dot(d).abs() * l <= 6.0 * p.noise
+    };
+    let on: Vec<bool> = (0..m.t.len()).into_par_iter().map(|i| todo[i] && along(i)).collect();
+    // columns: vertices with the same place in the section
+    let mut ids: Vec<u32> = (0..m.t.len()).filter(|&i| on[i]).flat_map(|i| m.t[i]).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let at = section(&s, &ids.iter().map(|&v| m.v[v as usize]).collect::<Vec<_>>());
+    let near = 4.0 * p.noise;
+    let mut cells: HashMap<[i64; 2], Vec<usize>> = HashMap::new();
+    let mut columns: Vec<([f64; 2], usize)> = Vec::new();
+    let mut column: HashMap<u32, usize> = HashMap::new();
+    for (&v, q) in ids.iter().zip(&at) {
+        let c = q.map(|x| (x / near).floor() as i64);
+        let around = (-1..=1).flat_map(|a| (-1..=1).map(move |b| [c[0] + a, c[1] + b]));
+        let same = around
+            .filter_map(|c| cells.get(&c))
+            .flatten()
+            .copied()
+            .find(|&k| crate::spline::dist(&columns[k].0, q) <= near);
+        let k = same.unwrap_or_else(|| {
+            cells.entry(c).or_default().push(columns.len());
+            columns.push((*q, 0));
+            columns.len() - 1
+        });
+        columns[k].1 += 1;
+        column.insert(v, k);
+    }
+    // Neighbours in the profile: the two that most triangles connect.  Single
+    // triangles at the ends of a wall may skip a column.
+    let mut links: Vec<HashMap<usize, usize>> = vec![HashMap::new(); columns.len()];
+    for i in (0..m.t.len()).filter(|&i| on[i]) {
+        let c = m.t[i].map(|v| column[&v]);
+        for (a, b) in [(c[0], c[1]), (c[1], c[2]), (c[2], c[0])] {
+            if a != b && columns[a].1 >= 3 && columns[b].1 >= 3 {
+                *links[a].entry(b).or_default() += 1;
+                *links[b].entry(a).or_default() += 1;
+            }
+        }
+    }
+    let two: Vec<Vec<usize>> = links
+        .iter()
+        .map(|l| {
+            let mut l: Vec<(usize, usize)> = l.iter().map(|(&k, &n)| (n, k)).collect();
+            l.sort_unstable_by_key(|x| std::cmp::Reverse(*x));
+            let most = l.first().map_or(0, |x| x.0);
+            l.into_iter().take(2).filter(|x| 10 * x.0 >= most).map(|x| x.1).collect()
+        })
+        .collect();
+    let next: Vec<Vec<usize>> =
+        (0..two.len()).map(|a| two[a].iter().copied().filter(|&b| two[b].contains(&a)).collect()).collect();
+    let good = |k: usize| columns[k].1 >= 3;
+    let mut seen = vec![false; columns.len()];
+    let mut order: Vec<usize> = (0..columns.len()).filter(|&k| good(k)).collect();
+    // ends of open profiles first
+    order.sort_by_key(|&k| next[k].iter().filter(|&&n| good(n)).count());
+    for start in order {
+        if seen[start] {
+            continue;
+        }
+        let mut chain = vec![start];
+        seen[start] = true;
+        let closed = loop {
+            let last = chain[chain.len() - 1];
+            match next[last].iter().find(|&&n| good(n) && !seen[n]) {
+                Some(&n) => {
+                    seen[n] = true;
+                    chain.push(n);
+                }
+                None => break chain.len() > 3 && next[last].contains(&start),
+            }
+        };
+        let n = chain.len();
+        let q: Vec<[f64; 2]> = chain.iter().map(|&k| columns[k].0).collect();
+        // How far a point is beside the cubic through the two neighbours on
+        // either side, relative to their distance.
+        let beside = |i: usize| {
+            if !closed && (i < 2 || i + 2 >= n) || n < 8 {
+                return 0.0;
+            }
+            let g = |k: usize| q[(i + n + k - 2) % n];
+            let (a, b, c, d, e) = (g(0), g(1), g(2), g(3), g(4));
+            let l = |a: &[f64; 2], b: &[f64; 2]| crate::spline::dist(a, b);
+            let t = [-l(&a, &b) - l(&b, &c), -l(&b, &c), l(&c, &d), l(&c, &d) + l(&d, &e)];
+            let x: [f64; 2] = std::array::from_fn(|k| {
+                let y = [a[k], b[k], d[k], e[k]];
+                (0..4)
+                    .map(|i| y[i] * (0..4).filter(|&j| j != i).map(|j| -t[j] / (t[i] - t[j])).product::<f64>())
+                    .sum()
+            });
+            (l(&x, &c) - 4.0 * near).max(0.0) / l(&b, &d)
+        };
+        // A corner stands out of a profile that the mesh resolves well.  Bends
+        // as narrow as the grid are off by up to thirty times the median.
+        let off: Vec<f64> = (0..n).map(beside).collect();
+        let corner = |i: usize| {
+            let mut e: Vec<f64> = (0..17)
+                .filter(|k| closed || i + k >= 8 && i + k - 8 < n)
+                .map(|k| (i + n + k - 8) % n)
+                .filter(|&k| k.abs_diff(i).min(n - k.abs_diff(i)) > 2)
+                .map(|k| off[k])
+                .collect();
+            e.sort_by(f64::total_cmp);
+            off[i] > 0.06 && e.get(e.len() / 2).is_some_and(|e| off[i] > 40.0 * e)
+        };
+        let cuts: Vec<usize> = (0..n).filter(|&i| corner(i)).collect();
+        let parts: Vec<(Vec<[f64; 2]>, bool)> = if cuts.is_empty() {
+            vec![(q.clone(), closed)]
+        } else {
+            let turn = if closed { cuts[0] } else { 0 };
+            let r: Vec<usize> = (0..n).map(|i| (i + turn) % n).collect();
+            r.split(|i| cuts.contains(i)).map(|r| (r.iter().map(|&i| q[i]).collect(), false)).collect()
+        };
+        for (mut q, closed) in parts {
+            if q.len() < 5 {
+                continue;
+            }
+            if closed {
+                q.push(q[0]);
+            }
+            s.profile = Some(Arc::new(
+                Spline::fit(&q, closed, 0.5 * p.tol, q.len() / 2, false, false, q.len())
+                    .unwrap_or_else(|| Spline::interpolate(&q, closed)),
+            ));
+            let tris: Vec<u32> = (0..m.t.len() as u32)
+                .into_par_iter()
+                .filter(|&i| on[i as usize] && todo[i as usize] && s.max_dist(&m.tri(i as usize)) <= p.tol)
+                .collect();
+            let pts = m.points(&tris).len();
+            if tris.len() < 12 || pts < 3 * q.len() {
+                continue;
+            }
+            tris.iter().for_each(|&i| todo[i as usize] = false);
+            s.sign = orientation(&s, m, &tris);
+            out.push(closed_form(&s, m, &tris, p).unwrap_or_else(|| (s.clone(), tris)));
+        }
+    }
+}
+
 /// Sweeps along one common motion.
 fn along(mut k: Motion, m: &Mesh, todo: &mut [bool], order: &[u32], p: &Params, out: &mut Vec<Patch>) {
     let c_max = (1.05 * p.max_angle).cos();
@@ -673,7 +1082,9 @@ fn along(mut k: Motion, m: &Mesh, todo: &mut [bool], order: &[u32], p: &Params, 
 ///
 /// Smooth patches of different size propose motions; each is grown, refitted
 /// and finally checked against its fitted profile.
-pub fn sweeps(m: &Mesh, free: &[bool], p: &Params) -> Vec<Patch> {
+///
+/// `known` are directions of surfaces that are certain already.
+pub fn sweeps(m: &Mesh, free: &[bool], known: &[V3], p: &Params) -> Vec<Patch> {
     if !(p.enabled[Extrusion as usize] || p.enabled[Revolution as usize] || p.enabled[Helical as usize]) {
         return Vec::new();
     }
@@ -681,7 +1092,10 @@ pub fn sweeps(m: &Mesh, free: &[bool], p: &Params) -> Vec<Patch> {
     let mut todo = free.to_vec();
     let mut out: Vec<Patch> = Vec::new();
     let order = by_area(m);
-    for k in common_motions(m, free, p) {
+    if !p.loose {
+        known.iter().for_each(|&d| walls(d, m, &mut todo, p, &mut out));
+    }
+    for k in common_motions(m, &todo.clone(), known, p) {
         along(k, m, &mut todo, &order, p, &mut out);
     }
     let mut failures = 0;
@@ -766,7 +1180,7 @@ pub fn height_field(
         if dim > pts.len() / 2 + 16 {
             return None;
         }
-        let mut f = HeightField { net: vec![0.0; dim], cells, origin, step: [ext[0] / cells[0] as f64, ext[1] / cells[1] as f64] };
+        let mut f = HeightField { net: vec![0.0; dim], cells, origin, step: [ext[0] / cells[0] as f64, ext[1] / cells[1] as f64], closed: false, repeat: 1 };
         let w = 3 * row + 4;
         let mut a = vec![0.0; dim * w];
         for p in &q {
@@ -932,7 +1346,7 @@ pub const FACET: usize = FACE + 6;
 /// contours; the basis for choosing between competing descriptions.
 pub fn cost(s: &Surface) -> usize {
     FACE + match s.kind {
-        Freeform => 10 + s.field.as_ref().map_or(0, |f| f.net.len()),
+        Freeform | Blend => 10 + s.field.as_ref().map_or(0, |f| f.net.len() / f.repeat),
         Extrusion | Revolution | Helical => 10 + 4 * s.profile.as_ref().map_or(0, |p| p.nodes.len()),
         k => [6, 8, 9, 7, 10, 11, 13][k as usize],
     }

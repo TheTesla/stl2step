@@ -2,7 +2,9 @@
 //!
 //! See [`pipeline::convert`] for the entry point.
 
+pub mod blend;
 pub mod brep;
+pub mod coaxial;
 pub mod curve;
 pub mod distance;
 pub mod general;

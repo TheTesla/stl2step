@@ -59,6 +59,15 @@ impl<const D: usize> Spline<D> {
         (i, (u - self.nodes[i].u) / (self.nodes[i + 1].u - self.nodes[i].u))
     }
 
+    /// Value and derivative at a parameter; a closed spline is periodic.
+    pub fn value(&self, u: f64) -> ([f64; D], [f64; D]) {
+        let (a, b) = (self.nodes[0].u, self.nodes[self.nodes.len() - 1].u);
+        let u = if self.closed { a + (u - a).rem_euclid(b - a) } else { u.clamp(a, b) };
+        let (i, s) = self.locate(u);
+        let h = self.nodes[i + 1].u - self.nodes[i].u;
+        (self.point(i, s), self.slope(i, s).map(|t| t / h))
+    }
+
     /// Value at the fraction `f` (0..1) of the knot range.
     pub fn at(&self, f: f64) -> [f64; D] {
         let (a, b) = (self.nodes[0].u, self.nodes[self.nodes.len() - 1].u);
@@ -354,6 +363,62 @@ impl Spline<2> {
         }
     }
 
+    /// Continues both ends of an open curve by `len`, following their
+    /// curvature.  With `polar` radius and angle are continued: the section of
+    /// a straight thread flank is a spiral, which stays exact that way.
+    pub fn prolong(&mut self, len: f64, polar: bool, keep_positive: bool) {
+        if !self.closed && self.nodes.len() > 4 {
+            // straight ends added by `extend` say nothing about the curvature
+            let n = self.nodes.len() - 1;
+            if self.nodes[n].t == self.nodes[n - 1].t {
+                self.nodes.pop();
+            }
+            if self.nodes[0].t == self.nodes[1].t {
+                self.nodes.remove(0);
+            }
+        }
+        let whole = self.nodes[self.nodes.len() - 1].u - self.nodes[0].u;
+        let back = len.min(0.25 * whole);
+        if self.closed || !(back > 0.0) {
+            return;
+        }
+        for end in [true, false] {
+            let n = self.nodes.len() - 1;
+            let (u, dir) = if end { (self.nodes[n].u, -1.0) } else { (self.nodes[0].u, 1.0) };
+            let first = if end { self.nodes[n].p } else { self.nodes[0].p };
+            let start = first[1].atan2(first[0]);
+            let point = |d: f64| -> [f64; 2] {
+                let (i, a) = self.locate(u + dir * d);
+                let p = self.point(i, a);
+                if !polar {
+                    return p;
+                }
+                let (sn, cs) = start.sin_cos();
+                [p[0].hypot(p[1]), (p[1] * cs - p[0] * sn).atan2(p[0] * cs + p[1] * sn)]
+            };
+            let (p, q, r) = (point(0.0), point(back), point(2.0 * back));
+            // parabola through three points, d counts outwards
+            let slope: [f64; 2] = std::array::from_fn(|k| (3.0 * p[k] - 4.0 * q[k] + r[k]) / (2.0 * back));
+            let bend: [f64; 2] = std::array::from_fn(|k| (p[k] - 2.0 * q[k] + r[k]) / (back * back));
+            const PIECES: usize = 6;
+            for i in 1..=PIECES {
+                let d = len * i as f64 / PIECES as f64;
+                let mut p: [f64; 2] = std::array::from_fn(|k| p[k] + slope[k] * d + 0.5 * bend[k] * d * d);
+                let mut t: [f64; 2] = std::array::from_fn(|k| slope[k] + bend[k] * d);
+                if (polar || keep_positive) && p[0] <= 0.0 {
+                    break;
+                }
+                if polar {
+                    let (sn, cs) = (start + p[1]).sin_cos();
+                    t = [t[0] * cs - p[0] * t[1] * sn, t[0] * sn + p[0] * t[1] * cs];
+                    p = [p[0] * cs, p[0] * sn];
+                }
+                let q = Node { u: u - dir * d, p, t: t.map(|t| -dir * t) };
+                if end { self.nodes.push(q) } else { self.nodes.insert(0, q) }
+            }
+        }
+    }
+
     /// Prolongs an open profile so that contours stay on the surface.
     pub fn extend(&mut self, keep_positive: bool) {
         let n = self.nodes.len();
@@ -373,6 +438,23 @@ impl Spline<2> {
             }
         }
     }
+}
+
+/// Do the ends of a chain of points run smoothly into each other?  Then the
+/// curve is closed and points are only missing in between.
+fn facing(p: &[[f64; 2]]) -> bool {
+    let n = p.len();
+    let k = (n / 20).clamp(3, 8);
+    if n < 8 * k {
+        return false;
+    }
+    let dir = |a: [f64; 2], b: [f64; 2]| {
+        let l = dist(&a, &b).max(1e-300);
+        [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+    };
+    let (end, over, start) = (dir(p[n - 1 - k], p[n - 1]), dir(p[n - 1], p[0]), dir(p[0], p[k]));
+    let along = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1] > 0.9;
+    along(end, over) && along(over, start)
 }
 
 /// Sorts scattered 2D points lying on one simple curve.
@@ -453,7 +535,8 @@ pub fn order_points(q: &[[f64; 2]], cells: usize) -> Option<(Vec<[f64; 2]>, bool
     if (0..k).any(|i| !on[i] && p.iter().all(|e| dist(e, &c[i]) > 3.0 * cell)) {
         return None;
     }
-    let closed = p.len() > 5 && dist(&p[0], &p[p.len() - 1]) <= 1.8 * longest;
+    let gap = dist(&p[0], &p[p.len() - 1]);
+    let closed = p.len() > 5 && (gap <= 1.8 * longest || gap <= 8.0 * longest && facing(&p));
     if closed {
         p.push(p[0]);
     }

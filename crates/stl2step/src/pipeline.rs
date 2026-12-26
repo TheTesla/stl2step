@@ -10,7 +10,7 @@ use crate::segment::{fit_patch, flatten, grow, has_evidence, segment, smooth_com
 use crate::step::{self, describe, Extra};
 use crate::surface::{Surface, *};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -100,7 +100,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     // rounding error of float32 coordinates and of six digit ASCII files
     let noise = 3e-7 * (hi - lo).norm().max(0.5 * far);
     let max_angle = opt.max_angle.to_radians();
-    let mut enabled = [false; 11];
+    let mut enabled = [false; 12];
     opt.kinds.iter().for_each(|&k| enabled[k as usize] = true);
     // Genuine surfaces fit within the rounding noise, whatever the user allows
     // in addition.  So they are searched first and exactly.
@@ -108,18 +108,29 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
     let tol = user.map_or(10.0 * noise, |t| t.min(10.0 * noise));
     let mut p = Params { noise, tol, loose: false, max_angle, enabled };
 
-    let m = Mesh::build(tri, noise, max_angle)?;
+    let mut m = Mesh::build(tri, noise, max_angle)?;
     lap("mesh");
     let fac = Facets::find(&m, 2.0 * noise);
     let (special, planes) = segment(&m, &fac, &p);
     lap("special surfaces");
     let mut seg = Segmentation::new(&m, special, planes);
     seg.join_planes(&m, &p);
+    seg.certify(&m, &p);
+    seg.coaxial(&m, &p);
+    seg.join_equal(&m, &p);
+    seg.sharpen(&m, &p);
+    // the profile of a sweep is only an approximation, more digits than the mesh
+    // can tell would break it into pieces
+    p.tol = p.tol.max(0.002 * m.grid);
     seg.sweep(&m, &fac, &p);
     lap("swept surfaces");
+    seg.sharpen(&m, &p);
+    seg.blend(&mut m, &fac, &p);
+    lap("sharp edges");
     if let Some(t) = user.or_else(|| seg.automatic(&m, &fac, &p)).filter(|&t| t > 12.0 * noise) {
         (p.tol, p.loose) = (t, true);
         seg.dissolve(&m, &fac, &p);
+        seg.blend(&mut m, &fac, &p);
         // facets as they are; merging decides what belongs together
         let exact = Params { loose: false, tol: 10.0 * noise, ..p };
         let rest = flatten(&m, &fac, &mut seg.free(), &exact);
@@ -156,18 +167,33 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
             seg.put(g);
         }
         lap("freeform surfaces");
+        // contours move onto the true edges and are checked like tolerant ones
+        p.loose = m.grid > 0.0;
     }
     let tol = p.tol;
     let mut round = 0;
+    let mut before: Vec<u32> = Vec::new();
     let (region, mut surf, groups, points, brep) = loop {
         if p.loose {
-            seg.islands(&m, &p);
-            seg.swallow(&m, &p);
+            // what a round has released must not come back in the next one
+            if round == 0 {
+                seg.islands(&m, &p);
+            }
+            seg.swallow(&m, &p, if round == 0 { 8.0 } else { 3.0 });
         }
         let (region, mut surf) = connected(&m, seg.region.clone(), seg.surf.clone());
         let mut groups = vec![Vec::new(); surf.len()];
         region.iter().enumerate().for_each(|(i, &r)| groups[r as usize].push(i as u32));
-        let points: Vec<Vec<V3>> = groups.iter().map(|g| m.points(g)).collect();
+        let mut points: Vec<Vec<V3>> = groups.iter().map(|g| m.points(g)).collect();
+        if m.grid > 0.0 {
+            // facets that cut off an edge also have vertices of the other surface
+            for (s, q) in surf.iter().zip(&mut points) {
+                let on: Vec<V3> = q.iter().copied().filter(|&q| s.dist(q) <= 2.0 * p.tol).collect();
+                if on.len() >= 3 && 2 * on.len() >= q.len() {
+                    *q = on;
+                }
+            }
+        }
         if p.loose {
             surf.par_iter_mut().zip(&groups).zip(&points).for_each(|((s, g), q)| {
                 if let Some(n) = refit(s, &m, g, q, p.tol) {
@@ -180,10 +206,11 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
         let (brep, bad) = brep::build(&m, &region, &surf, &p);
         lap("contours");
         round += 1;
-        if bad.is_empty() || round > 5 {
+        if bad.is_empty() || bad == before || round > 5 {
             break (region, surf, groups, points, brep);
         }
         // small surfaces that fail twice are accidental
+        before = bad.clone();
         let mut bad = bad;
         if round > 1 {
             let fail: std::collections::HashSet<u32> = bad.iter().map(|&i| region[i as usize]).collect();
@@ -195,11 +222,17 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
             let own = seg.region[i];
             let fits = |r: u32| {
                 let s = &seg.surf[r as usize];
-                s.max_dist(&m.tri(i)) <= 4.0 * p.tol
+                s.max_dist(&m.tri(i)) <= 3.0 * p.tol
                     && (m.height[i] < 4.0 * p.tol || s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i]) > 0.8)
             };
             let mut near = m.adj[i].iter().filter(|&&j| j != NONE).map(|&j| seg.region[j as usize]);
             seg.region[i] = near.find(|&r| r != NONE && r != own && fits(r)).unwrap_or(NONE);
+        }
+        // what was released together may well be one patch
+        if round < 3 && m.grid > 0.0 {
+            for g in freeform(&m, &fac, &seg.free(), &p) {
+                seg.put(g);
+            }
         }
         for g in flatten(&m, &fac, &mut seg.free(), &Params { loose: false, tol: 10.0 * noise, ..p }) {
             seg.put(g);
@@ -227,7 +260,7 @@ pub fn convert(tri: &[[V3; 3]], opt: &Options, name: &str) -> Result<Output, Str
             s.c += s.z * (0.5 * (a + b));
         }
         if let Some(f) = s.field.clone() {
-            let q: Vec<V3> = q.iter().map(|&q| s.local(q)).collect();
+            let q: Vec<[f64; 2]> = q.iter().map(|&q| s.params(q)).collect();
             let ext = |k: usize| q.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |r, q| [r[0].min(q[k]), r[1].max(q[k])]);
             let (x, y) = (ext(0), ext(1));
             let mut f = (*f).clone();
@@ -286,6 +319,302 @@ impl Segmentation {
         patches.into_iter().for_each(|g| s.put(g));
         s.fixed[..planes].fill(true);
         s
+    }
+
+    /// Marks closed form surfaces of an iso-surface mesh as certain.
+    ///
+    /// Its vertices are exact and numerous, so a cylinder that fits many of them
+    /// within the rounding noise is genuine.  Kinds with more parameters also
+    /// follow a part of any smooth surface; those patches end in the middle of it.
+    fn certify(&mut self, m: &Mesh, p: &Params) {
+        if m.grid == 0.0 {
+            return;
+        }
+        let c_max = (0.7 * p.max_angle).cos();
+        let mut groups = vec![Vec::new(); self.surf.len()];
+        self.region.iter().enumerate().filter(|x| *x.1 != NONE).for_each(|(i, &r)| groups[r as usize].push(i as u32));
+        for (r, g) in groups.iter().enumerate() {
+            let kind = self.surf[r].kind;
+            if self.fixed[r] || kind >= Extrusion {
+                continue;
+            }
+            // Rounding is spread evenly up to the noise, its mean square is a
+            // third of that.  A patch that approximates another surface has
+            // grown until it reached the tolerance, which is far more.
+            let q = m.inner(g, |j| self.region[j] == r as u32);
+            let mean = q.iter().map(|&q| self.surf[r].dist(q).powi(2)).sum::<f64>() / q.len().max(1) as f64;
+            // more points than the seven parameters of the most general kind
+            if q.len() > 7 && mean > p.noise.powi(2) / 3.0 {
+                g.iter().for_each(|&i| self.region[i as usize] = NONE);
+                continue;
+            }
+            if q.len() < 20 {
+                continue;
+            }
+            let (mut all, mut open) = (0.0, 0.0);
+            for &i in g {
+                let t = m.tri(i as usize);
+                for k in 0..3 {
+                    let j = m.adj[i as usize][k];
+                    if j != NONE && self.region[j as usize] == r as u32 {
+                        continue;
+                    }
+                    let l = (t[(k + 1) % 3] - t[k]).norm();
+                    all += l;
+                    if j != NONE && self.region[j as usize] == NONE && m.normal[i as usize].dot(m.normal[j as usize]) > c_max {
+                        open += l;
+                    }
+                }
+            }
+            self.fixed[r] = kind <= Sphere || open <= 0.35 * all;
+        }
+    }
+
+    /// Freeform surfaces around the axes of the surfaces found so far.
+    fn axes(&self, m: &Mesh, ok: impl Fn(usize) -> bool) -> Vec<Surface> {
+        let size = self.sizes();
+        let mut order: Vec<usize> = (0..self.surf.len()).filter(|&r| size[r] > 0 && ok(r)).collect();
+        order.sort_by_key(|&r| std::cmp::Reverse(size[r]));
+        crate::coaxial::axes(order.into_iter().map(|r| &self.surf[r]), m.size, 8)
+    }
+
+    /// One surface found in several areas becomes one patch.
+    fn join_equal(&mut self, m: &Mesh, p: &Params) {
+        let mut groups = vec![Vec::new(); self.surf.len()];
+        self.region.iter().enumerate().filter(|x| *x.1 != NONE).for_each(|(i, &r)| groups[r as usize].push(i as u32));
+        let mut order: Vec<usize> = (0..groups.len()).filter(|&r| self.fixed[r] && !groups[r].is_empty()).collect();
+        order.sort_by_key(|&r| (std::cmp::Reverse(groups[r].len()), r));
+        let points: Vec<Vec<V3>> = groups.iter().map(|g| m.points(g)).collect();
+        for (k, &b) in order.iter().enumerate() {
+            let on = |a: usize| {
+                let (s, t) = (&self.surf[a], &self.surf[b]);
+                s.kind == t.kind && s.kind < Extrusion && points[b].iter().all(|&q| s.dist(q) <= p.tol)
+            };
+            if let Some(&a) = order[..k].iter().find(|&&a| on(a)) {
+                groups[b].iter().for_each(|&i| self.region[i as usize] = a as u32);
+            }
+        }
+    }
+
+    /// Surfaces of closed form around the axes that are certain.
+    fn coaxial(&mut self, m: &Mesh, p: &Params) {
+        let axes = self.axes(m, |r| self.fixed[r]);
+        for g in crate::coaxial::coaxial(m, &axes, &mut self.free(), p) {
+            self.put(g);
+            *self.fixed.last_mut().unwrap() = true;
+        }
+    }
+
+    fn blend(&mut self, m: &mut Mesh, fac: &Facets, p: &Params) {
+        // Small patches in a blend are accidental, larger ones may be as well.
+        for most in [20, usize::MAX] {
+            self.blend_over(most, m, fac, p);
+        }
+    }
+
+    /// Blends over free triangles and uncertain patches with less than `most`
+    /// inner vertices.
+    fn blend_over(&mut self, most: usize, m: &mut Mesh, fac: &Facets, p: &Params) {
+        if !self.region.contains(&NONE) {
+            return;
+        }
+        let axes = self.axes(m, |_| true);
+        let mut groups = vec![Vec::new(); self.surf.len()];
+        self.region.iter().enumerate().filter(|x| *x.1 != NONE).for_each(|(i, &r)| groups[r as usize].push(i as u32));
+        let small: Vec<bool> = (groups.iter().enumerate())
+            .map(|(r, g)| {
+                !self.fixed[r] && (self.surf[r].kind < Extrusion || most < usize::MAX)
+                    && (most == usize::MAX || m.inner(g, |j| self.region[j] == r as u32).len() < most)
+            })
+            .collect();
+        let open: Vec<bool> = (self.region.iter())
+            .map(|&r| r == NONE || small[r as usize])
+            .collect();
+        for g in crate::blend::blends(m, fac, &axes, &open, p) {
+            // that would only join patches that are described already
+            if !g.1.iter().any(|&i| self.region[i as usize] == NONE) {
+                continue;
+            }
+            // single defects of the mesh are put onto the surface
+            let own: HashSet<u32> = g.1.iter().copied().collect();
+            for v in m.vertex_ids(&g.1) {
+                let q = m.v[v as usize];
+                let (d, n) = g.0.eval(q);
+                if d.abs() > p.tol && m.around(v as usize).iter().all(|i| own.contains(i) || open[*i as usize]) {
+                    m.shift(v as usize, q - n * d);
+                }
+            }
+            self.put(g);
+            *self.fixed.last_mut().unwrap() = true;
+        }
+    }
+
+    /// Closes the edges an iso-surface mesh has truncated.
+    ///
+    /// The grid lines of such a mesh cut the true surfaces, so every vertex lies
+    /// exactly on one of them, even in the facets that cut off an edge.  Patches
+    /// without any vertex of their own are therefore no surfaces: a genuine
+    /// chamfer would be cut by grid lines, too.  Their triangles go to the larger
+    /// one of the surfaces that meet there.  As the rule is the same all along an
+    /// edge, the new border is the last row of vertices of the smaller surface.
+    fn sharpen(&mut self, m: &Mesh, p: &Params) {
+        if m.grid == 0.0 {
+            return;
+        }
+        let around = |v: usize| &m.vt[m.vs[v] as usize..m.vs[v + 1] as usize];
+        let n = self.surf.len();
+        let mut own = vec![0usize; n];
+        for v in 0..m.v.len() {
+            if let Some((&a, rest)) = around(v).split_first() {
+                let r = self.region[a as usize];
+                if r != NONE && rest.iter().all(|&j| self.region[j as usize] == r) {
+                    own[r as usize] += 1;
+                }
+            }
+        }
+        let size = self.sizes();
+        let real = |r: u32| r != NONE && own[r as usize] >= 3;
+        let rank = |r: u32| (size[r as usize], r);
+        // surfaces through every vertex, spreading from the recognised patches
+        let mut on: Vec<Vec<u32>> = vec![Vec::new(); m.v.len()];
+        for (v, on) in on.iter_mut().enumerate() {
+            on.extend(around(v).iter().map(|&j| self.region[j as usize]).filter(|&r| real(r)));
+            on.sort_unstable();
+            on.dedup();
+        }
+        // Which surfaces are near spreads through all the open vertices, whether
+        // they are on them or not: a chamfer narrower than the mesh shows up in
+        // single vertices only.
+        let open: Vec<bool> = (0..m.v.len()).map(|v| around(v).iter().any(|&j| !real(self.region[j as usize]))).collect();
+        let mut open = open;
+        for _ in 0..2 {
+            let old = open.clone();
+            (0..m.v.len()).for_each(|v| open[v] |= around(v).iter().any(|&j| m.t[j as usize].iter().any(|&w| old[w as usize])));
+        }
+        let mut near = on.clone();
+        for _ in 0..8 {
+            let old = near.clone();
+            near.par_iter_mut().enumerate().filter(|x| open[x.0]).for_each(|(v, near)| {
+                for &w in around(v).iter().flat_map(|&j| &m.t[j as usize]) {
+                    near.extend(&old[w as usize]);
+                }
+                near.sort_unstable();
+                near.dedup();
+            });
+        }
+        on.par_iter_mut().zip(&near).enumerate().filter(|x| open[x.0]).for_each(|(v, (on, near))| {
+            for &r in near {
+                let s = &self.surf[r as usize];
+                // profiles are approximations
+                let tol = if s.kind < Extrusion { p.tol } else { 3.0 * p.tol.max(s.slack) };
+                if !on.contains(&r) && s.dist(m.v[v]) <= tol {
+                    on.push(r);
+                }
+            }
+            on.sort_unstable();
+        });
+        // At a corner that ends in a thin wedge other surfaces lie in between.
+        // The vertex tells by itself where it belongs, it is exact.
+        if on.iter().any(|o| o.is_empty()) {
+            let mut start: Vec<Vec<u32>> = vec![Vec::new(); n];
+            for (v, near) in near.iter().enumerate() {
+                let mut r: Vec<u32> = around(v).iter().map(|&j| self.region[j as usize]).collect();
+                r.sort_unstable();
+                r.dedup();
+                // vertices inside of the patch lead nowhere
+                if near.len() > 1 || r.len() > 1 {
+                    r.into_iter().filter(|&r| real(r)).for_each(|r| start[r as usize].push(v as u32));
+                }
+            }
+            // every surface spreads over the mesh around it
+            let hits: Vec<(u32, u32)> = (0..n as u32)
+                .into_par_iter()
+                .filter(|&r| real(r))
+                .map_init(
+                    || vec![u32::MAX; m.v.len()],
+                    |seen, r| {
+                        let mut out = Vec::new();
+                        let mut ring: Vec<u32> = start[r as usize].clone();
+                        ring.iter().for_each(|&v| seen[v as usize] = r);
+                        for _ in 0..12 {
+                            let mut next = Vec::new();
+                            for &w in ring.iter().flat_map(|&v| around(v as usize)).flat_map(|&j| &m.t[j as usize]) {
+                                if seen[w as usize] != r {
+                                    seen[w as usize] = r;
+                                    next.push(w);
+                                    if on[w as usize].is_empty() && self.surf[r as usize].dist(m.v[w as usize]) <= p.tol {
+                                        out.push((w, r));
+                                    }
+                                }
+                            }
+                            ring = next;
+                        }
+                        out
+                    },
+                )
+                .flatten()
+                .collect();
+            hits.into_iter().for_each(|(v, r)| on[v as usize].push(r));
+            on.iter_mut().for_each(|o| o.sort_unstable());
+        }
+        let mut todo = Vec::new();
+        for i in 0..m.t.len() {
+            if real(self.region[i]) {
+                continue;
+            }
+            let at = m.t[i].map(|v| &on[v as usize]);
+            if at.iter().any(|a| a.is_empty()) {
+                continue;
+            }
+            let facing = |r: u32| {
+                let s = &self.surf[r as usize];
+                s.sign * s.eval(m.centroid[i]).1.dot(m.normal[i])
+            };
+            let whole = at[0].iter().copied().filter(|r| at[1].contains(r) && at[2].contains(r) && facing(*r) > 0.7);
+            let to = whole.max_by(|&a, &b| facing(a).total_cmp(&facing(b))).or_else(|| {
+                at.iter().flat_map(|a| a.iter().copied()).max_by_key(|&r| rank(r))
+            });
+            todo.push((i, to.unwrap()));
+        }
+        let mut core: Vec<bool> = self.region.iter().map(|&r| real(r)).collect();
+        for &(i, r) in &todo {
+            self.region[i] = r;
+        }
+        // splinters without connection to their surface go to a neighbour
+        for _ in 0..6 {
+            let mut reached = core.clone();
+            let mut stack: Vec<usize> = (0..m.t.len()).filter(|&i| core[i]).collect();
+            while let Some(i) = stack.pop() {
+                for j in m.adj[i] {
+                    if j != NONE && !reached[j as usize] && self.region[j as usize] == self.region[i] {
+                        reached[j as usize] = true;
+                        stack.push(j as usize);
+                    }
+                }
+            }
+            let lost: Vec<usize> = todo.iter().map(|x| x.0).filter(|&i| !reached[i]).collect();
+            if lost.is_empty() {
+                break;
+            }
+            for &(i, _) in &todo {
+                core[i] = reached[i];
+            }
+            let mut change = Vec::new();
+            for i in lost {
+                let near = m.adj[i].iter().filter(|&&j| j != NONE && reached[j as usize]).map(|&j| self.region[j as usize]);
+                if let Some(r) = near.max_by_key(|&r| (m.t[i].iter().filter(|&&v| on[v as usize].contains(&r)).count(), rank(r))) {
+                    change.push((i, r));
+                }
+            }
+            change.into_iter().for_each(|(i, r)| self.region[i] = r);
+        }
+        // release accidental patches that lost some of their triangles
+        let left = self.sizes();
+        for r in &mut self.region {
+            if *r != NONE && !real(*r) && left[*r as usize] < size[*r as usize] {
+                *r = NONE;
+            }
+        }
     }
 
     /// Joins neighbouring certain planes that rounding has separated.
@@ -372,6 +701,25 @@ impl Segmentation {
     ///
     /// A swept surface wins if its description is shorter than that of all the
     /// surfaces and left-over facets it replaces (minimum description length).
+    /// Directions of the certain surfaces, those of the largest first.
+    fn directions(&self, m: &Mesh, certain: &[bool]) -> Vec<V3> {
+        let mut area = vec![0.0; self.surf.len()];
+        for (i, &r) in self.region.iter().enumerate().filter(|x| *x.1 != NONE) {
+            area[r as usize] += m.area[i];
+        }
+        let mut order: Vec<usize> =
+            (0..self.surf.len()).filter(|&r| (certain[r] || self.fixed[r]) && self.surf[r].kind != Sphere && area[r] > 0.0).collect();
+        order.sort_by(|&a, &b| area[b].total_cmp(&area[a]));
+        let mut out: Vec<V3> = Vec::new();
+        for r in order {
+            let z = self.surf[r].z;
+            if out.len() < 12 && out.iter().all(|o| o.cross(z).norm() > 1e-3) {
+                out.push(z);
+            }
+        }
+        out
+    }
+
     fn sweep(&mut self, m: &Mesh, fac: &Facets, p: &Params) {
         let certain = self.certain(m, p);
         let open: Vec<bool> = self.region.iter().map(|&r| r == NONE || !self.fixed[r as usize]).collect();
@@ -386,7 +734,8 @@ impl Segmentation {
                 c.iter().for_each(|&i| busy[i as usize] = true);
             }
         }
-        let mut found = sweeps(m, &busy, p);
+        let known = self.directions(m, &certain);
+        let mut found = sweeps(m, &busy, &known, p);
         // A sweep that mostly consists of one certain surface would be shorter,
         // but give away what is known exactly.  Sweep only what is around it.
         let mut around = vec![false; m.t.len()];
@@ -405,7 +754,7 @@ impl Segmentation {
             good
         });
         if around.contains(&true) {
-            found.extend(sweeps(m, &around, p));
+            found.extend(sweeps(m, &around, &known, p));
         }
         for (s, tris) in found {
             let size = self.sizes();
@@ -424,7 +773,39 @@ impl Segmentation {
             let rest: Vec<u32> = (0..m.t.len() as u32)
                 .filter(|&i| !own[i as usize] && hit.contains_key(&self.region[i as usize]) && off(i))
                 .collect();
+            // An outline of lines and arcs is a sweep as well, but planes and
+            // cylinders say more.  A circle passes through any three points of a
+            // profile, so it takes twice as many to tell.
+            let mut parts: HashMap<u32, (f64, Vec<u32>)> = HashMap::new();
+            for &i in &tris {
+                let e = parts.entry(self.region[i as usize]).or_default();
+                *e = (e.0 + m.area[i as usize], std::mem::take(&mut e.1));
+                e.1.push(i);
+            }
+            parts.remove(&NONE);
+            let whole: f64 = parts.values().map(|x| x.0).sum();
+            let genuine = |r: u32, g: &[u32]| {
+                let kind = self.surf[r as usize].kind;
+                kind == Plane || kind <= Sphere && crate::general::positions(&s, &m.points(g), p.tol) >= 6
+            };
+            parts.retain(|&r, x| genuine(r, &x.1));
+            let told: f64 = parts.values().map(|x| x.0).sum();
+            // single facets between the arcs are the lines
+            if m.grid == 0.0 && !p.loose && told > 0.9 * whole && fac.count(&left) <= parts.len() + 1 {
+                continue;
+            }
             if cost(&s) + FACET * fac.count(&rest) < old {
+                let mut s = s;
+                if m.grid > 0.0 && s.profile.as_ref().is_some_and(|c| !c.closed) {
+                    // The true edge lies up to about a cell beyond the last
+                    // triangles that are whole.  A step along the axis of a
+                    // screw motion is a much longer way in the section.
+                    let reach = m.points(&tris).iter().map(|&q| s.local(q)).map(|q| q[0].hypot(q[1])).fold(0.0, f64::max);
+                    let helical = s.kind == Helical;
+                    let stretch = if helical { (1.0 + (s.s[0] * reach).powi(2)).sqrt() } else { 1.0 };
+                    let c = std::sync::Arc::make_mut(s.profile.as_mut().unwrap());
+                    c.prolong((1.5 * m.grid * stretch).min(std::f64::consts::PI * reach), helical, s.kind == Revolution);
+                }
                 self.region.iter_mut().filter(|r| hit.contains_key(r)).for_each(|r| *r = NONE);
                 self.put((s, tris));
             }
@@ -884,7 +1265,7 @@ impl Segmentation {
     }
 
     /// Surrounded crumbs of a few facets join the surface around them.
-    fn swallow(&mut self, m: &Mesh, p: &Params) {
+    fn swallow(&mut self, m: &Mesh, p: &Params, slack: f64) {
         let mut own: Vec<Vec<u32>> = vec![Vec::new(); self.surf.len()];
         let regions = connected(m, self.region.clone(), self.surf.clone()).0;
         own.resize(regions.iter().max().map_or(0, |&r| r as usize + 1), Vec::new());
@@ -903,7 +1284,7 @@ impl Segmentation {
             around.sort_unstable();
             around.dedup();
             let &[a] = &around[..] else { continue };
-            if a != NONE && m.points(g).iter().all(|&q| self.surf[a as usize].dist(q) <= 8.0 * p.tol) {
+            if a != NONE && m.points(g).iter().all(|&q| self.surf[a as usize].dist(q) <= slack * p.tol) {
                 g.iter().for_each(|&i| self.region[i as usize] = a);
             }
         }
@@ -1261,7 +1642,7 @@ mod island_tests {
             seg.put((s, part(k)));
         }
         seg.fixed[1] = true;
-        seg.islands(&m, &Params { noise, tol: 0.01, loose: true, max_angle, enabled: [true; 11] });
+        seg.islands(&m, &Params { noise, tol: 0.01, loose: true, max_angle, enabled: [true; 12] });
         assert!(part(1).iter().all(|&i| seg.region[i as usize] == 0));
         assert!(part(2).iter().all(|&i| seg.region[i as usize] == 2));
     }
@@ -1289,7 +1670,7 @@ mod island_tests {
         let mut plane = Surface::new(Plane, V3::ZERO, V3([0.0, 0.0, 1.0]));
         plane.sign = m.normal[0][2].signum();
         (0..3).for_each(|k| seg.put((plane.clone(), part(k))));
-        let p = Params { noise, tol: 0.01, loose: true, max_angle, enabled: [true; 11] };
+        let p = Params { noise, tol: 0.01, loose: true, max_angle, enabled: [true; 12] };
         // half of its border belongs to the edge of the plate
         seg.strips(&m, 0, 100, &plane, &p);
         assert!(part(1).iter().all(|&i| seg.region[i as usize] == 1));

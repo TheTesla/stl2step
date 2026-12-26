@@ -17,26 +17,28 @@ pub enum Kind {
     Extrusion,
     Revolution,
     Helical,
+    Blend,
     Freeform,
 }
 
 pub use Kind::*;
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
-        Plane, Cylinder, Cone, Sphere, Torus, EllipticCylinder, Ellipsoid, Extrusion, Revolution, Helical, Freeform,
+    pub const ALL: [Kind; 12] = [
+        Plane, Cylinder, Cone, Sphere, Torus, EllipticCylinder, Ellipsoid, Extrusion, Revolution, Helical,
+        Blend, Freeform,
     ];
 
     pub fn name(self) -> &'static str {
         [
             "plane", "cylinder", "cone", "sphere", "torus", "elliptic cylinder", "ellipsoid", "extrusion",
-            "revolution", "helical", "freeform",
+            "revolution", "helical", "blend", "freeform",
         ][self as usize]
     }
 
     /// Number of shape parameters.
-    fn shapes(self) -> usize {
-        [0, 1, 2, 1, 2, 2, 3, 0, 0, 1, 0][self as usize]
+    pub fn shapes(self) -> usize {
+        [0, 1, 2, 1, 2, 2, 3, 0, 0, 1, 0, 0][self as usize]
     }
 }
 
@@ -48,6 +50,11 @@ pub struct HeightField {
     pub cells: [usize; 2],
     pub origin: [f64; 2],
     pub step: [f64; 2],
+    /// The first direction is an angle all around; the last three rows repeat
+    /// the first ones.
+    pub closed: bool,
+    /// Number of equal parts one after the other along the first direction.
+    pub repeat: usize,
 }
 
 /// Weights of the uniform cubic B-spline.
@@ -73,7 +80,7 @@ impl HeightField {
     /// polynomials at the border, so the surface itself does not change.
     pub fn cover(&mut self, lo: [f64; 2], hi: [f64; 2]) {
         const MAX: f64 = 8.0;
-        for k in 0..2 {
+        for k in usize::from(self.closed)..2 {
             let end = self.origin[k] + self.step[k] * self.cells[k] as f64;
             let before = ((self.origin[k] - lo[k]) / self.step[k]).ceil().clamp(0.0, MAX) as usize;
             let after = ((hi[k] - end) / self.step[k]).ceil().clamp(0.0, MAX) as usize;
@@ -106,12 +113,16 @@ impl HeightField {
     /// Cell and local parameter along direction `k`.
     #[inline]
     pub fn locate(&self, k: usize, x: f64) -> (usize, f64) {
-        let a = (x - self.origin[k]) / self.step[k];
+        let mut a = (x - self.origin[k]) / self.step[k];
+        if self.closed && k == 0 {
+            a = a.rem_euclid(self.cells[0] as f64);
+        }
         let i = (a.floor().max(0.0) as usize).min(self.cells[k] - 1);
         (i, a - i as f64)
     }
 
-    fn eval(&self, x: f64, y: f64) -> (f64, f64, f64) {
+    /// Value and first derivatives.
+    pub fn eval(&self, x: f64, y: f64) -> (f64, f64, f64) {
         let ((i, s), (j, t)) = (self.locate(0, x), self.locate(1, y));
         let (wu, du, wv, dv) = (cubic(s), dcubic(s), cubic(t), dcubic(t));
         let row = self.cells[1] + 3;
@@ -128,11 +139,19 @@ impl HeightField {
     }
 }
 
+/// Angle of a direction, relative to `mid`.
+#[inline]
+fn around(e: f64, z: f64, mid: f64) -> f64 {
+    let (sn, cs) = mid.sin_cos();
+    (z * cs - e * sn).atan2(e * cs + z * sn)
+}
+
 /// One surface: local frame, shape parameters and optional splines.
 ///
 /// Shape parameters: cylinder and sphere radius; cone radius at `c` and half
 /// angle (radius grows along +z); torus radii; semi axes; for helical
-/// surfaces the rotation per unit of z.
+/// surfaces the rotation per unit of z; for blends the mean radius of the spine
+/// and the mean angle around it.
 #[derive(Clone, Debug)]
 pub struct Surface {
     pub kind: Kind,
@@ -143,9 +162,14 @@ pub struct Surface {
     pub s: [f64; 3],
     /// +1 if the outward side of the mesh agrees with the natural normal.
     pub sign: f64,
-    /// Profile of extrusions (x/y), helicoids (x/y) and revolutions (rho/z).
+    /// Profile of extrusions (x/y), helicoids (x/y) and revolutions (rho/z);
+    /// for blends the spine: radius and height, added to the mean ones, over the
+    /// angle around the axis.
     pub profile: Option<Arc<Spline<2>>>,
     pub field: Option<Arc<HeightField>>,
+    /// How far the vertices of the mesh are off, if that is more than the
+    /// tolerance.
+    pub slack: f64,
 }
 
 const TINY: f64 = 1e-300;
@@ -154,6 +178,7 @@ impl Surface {
     pub fn new(kind: Kind, c: V3, z: V3) -> Surface {
         let mut s = Surface {
             kind, c, x: V3::ZERO, y: V3::ZERO, z: V3::Z, s: [0.0; 3], sign: 1.0, profile: None, field: None,
+            slack: 0.0,
         };
         s.set_axis(z);
         s
@@ -175,6 +200,30 @@ impl Surface {
     #[inline]
     pub fn world(&self, q: V3) -> V3 {
         self.c + self.x * q[0] + self.y * q[1] + self.z * q[2]
+    }
+
+    /// Arguments of the height field.
+    pub fn params(&self, p: V3) -> [f64; 2] {
+        let q = self.local(p);
+        if self.kind == Blend {
+            let u = q[1].atan2(q[0]);
+            let c = self.spine(u).0;
+            [u, around(q[0].hypot(q[1]) - c[0], q[2] - c[1], self.s[1])]
+        } else {
+            [q[0], q[1]]
+        }
+    }
+
+    /// Radius and height of the spine of a blend at an angle, with derivatives.
+    #[inline]
+    pub fn spine(&self, u: f64) -> ([f64; 2], [f64; 2]) {
+        match &self.profile {
+            Some(c) => {
+                let (p, t) = c.value(u);
+                ([self.s[0] + p[0], p[1]], t)
+            }
+            None => ([self.s[0], 0.0], [0.0; 2]),
+        }
     }
 
     /// Distance and normal in local coordinates.  Exact except for the
@@ -226,6 +275,22 @@ impl Surface {
                 let w = a * (u * qy - v * qx);
                 let g = (1.0 + w * w).sqrt();
                 (d / g, v3((cs * u - sn * v) / g, (sn * u + cs * v) / g, w / g))
+            }
+            Blend => {
+                let r = (x * x + y * y).sqrt() + TINY;
+                let u = y.atan2(x);
+                let (c, dc) = self.spine(u);
+                let (e, z) = (r - c[0], z - c[1]);
+                let l = (e * e + z * z).sqrt() + TINY;
+                let (f, fu, fv) = self.field.as_ref().unwrap().eval(u, around(e, z, b));
+                // the spine moves below the point while the angle changes
+                let shift = (e * dc[0] + z * dc[1]) / l + fv * (z * dc[0] - e * dc[1]) / (l * l);
+                let (gu, gv) = ((fu + shift) / r, fv / l);
+                let g = (1.0 + gu * gu + gv * gv).sqrt();
+                // across the axis, along it and around it
+                let (o, h) = ((e / l + gv * z / l) / g, (z / l - gv * e / l) / g);
+                let t = -gu / g;
+                ((l - f) / g, v3(o * x / r - t * y / r, o * y / r + t * x / r, h))
             }
             Freeform => {
                 let (f, fx, fy) = self.field.as_ref().unwrap().eval(x, y);
@@ -308,7 +373,7 @@ impl Surface {
 
     /// Derivatives of the distance with respect to the increments of
     /// [`Surface::moved`].
-    fn gradient(&self, p: V3, size: f64) -> (f64, [f64; 9]) {
+    pub fn gradient(&self, p: V3, size: f64) -> (f64, [f64; 9]) {
         let q = self.local(p);
         let (d, l) = self.local_eval(q);
         let n = self.x * l[0] + self.y * l[1] + self.z * l[2];
@@ -671,7 +736,7 @@ mod tests {
     fn covering_more_does_not_change_the_height_field() {
         let cells = [3, 5];
         let net = (0..6 * 8).map(|i| ((i * 37 % 11) as f64).sin()).collect();
-        let f = HeightField { net, cells, origin: [1.0, -2.0], step: [0.5, 0.25] };
+        let f = HeightField { net, cells, origin: [1.0, -2.0], step: [0.5, 0.25], closed: false, repeat: 1 };
         let mut g = f.clone();
         g.cover([0.2, -2.6], [3.4, 0.1]);
         assert!(g.cells[0] > 3 && g.cells[1] > 5);
